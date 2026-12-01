@@ -8,7 +8,7 @@ import itertools
 import unittest
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -44,6 +44,52 @@ class TestEagerEvalWrapperTokenIds(unittest.TestCase):
                 wrapper = self._wrapper(**token_ids)
                 self.assertEqual(wrapper.eot_token_id, expected_eot)
                 self.assertEqual(wrapper.prefix_token_id, expected_prefix)
+
+
+class TestETPybindEvalWrapper(unittest.TestCase):
+    def test_max_length_fits_the_pte_token_input(self):
+        # use_kv_cache, get_max_seq_len, the forward's token input size, the
+        # eval's max_seq_length, and the max_length it should get.
+        cases = (
+            # Without a KV cache, a static-shape export takes exactly
+            # max_seq_length tokens, and a dynamic-shape export one less.
+            (False, 4, 4, 5, 4),
+            (False, 8, 7, 8, 7),
+            # A dynamic-shape KV export takes up to max_seq_length tokens.
+            (True, 125, 125, 128, 125),
+            (True, 256, 256, 128, 128),
+        )
+        for use_kv_cache, max_seq_len, tokens, max_seq_length, expected in cases:
+            with self.subTest(use_kv_cache=use_kv_cache, tokens=tokens):
+                pte = MagicMock()
+                pte.run_method.side_effect = {
+                    "use_kv_cache": [use_kv_cache],
+                    "get_max_seq_len": [max_seq_len],
+                }.get
+                pte.method_meta().input_tensor_meta().sizes.return_value = (1, tokens)
+                config = SimpleNamespace(
+                    base=SimpleNamespace(tokenizer_path="tokenizer.model"),
+                    export=SimpleNamespace(max_seq_length=max_seq_length),
+                )
+                with patch(
+                    "lm_eval.models.huggingface.HFLM.__init__", return_value=None
+                ), patch(
+                    "executorch.extension.pybindings.portable_lib._load_for_executorch",
+                    return_value=pte,
+                ), patch.object(
+                    eval_llama_lib, "get_tokenizer"
+                ), patch(
+                    "logging.warning"
+                ) as warning:
+                    wrapper = eval_llama_lib.gen_eval_wrapper(
+                        "llama3",
+                        SimpleNamespace(pte="model.pte", tokenizer_bin=None),
+                        config,
+                    )
+                self.assertEqual(wrapper.max_length, expected)
+                self.assertEqual(warning.called, expected < max_seq_length)
+                pte.method_meta.assert_called_with("forward")
+                pte.method_meta.return_value.input_tensor_meta.assert_called_with(0)
 
 
 class TestEvalLlamaWithAttentionSink(unittest.TestCase):
