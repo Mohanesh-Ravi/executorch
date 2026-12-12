@@ -770,16 +770,26 @@ inline std::vector<int32_t> resolve_ints(
   return out;
 }
 
-inline float resolve_float(
+// Float dtypes fill through float32, exact for integers only up to 2^24. Int
+// dtypes fill through int64, which MLX wraps to the dtype. Eager wraps only a
+// small negative int into an unsigned dtype, such as -1 into uint8, and raises
+// for other fills that do not fit. NaN, inf or a value beyond int64 is
+// undefined here. Bool skips int64, so 0.5 is true.
+inline Tensor resolve_fill(
     const std::variant<double, Vid>& v,
+    ::mlx::core::Dtype dtype,
     const ExecutionState& st) {
-  if (std::holds_alternative<double>(v)) {
-    return static_cast<float>(std::get<double>(v));
-  }
-  // The value may be stored as int32_t (from SymInt computations) or float.
-  const auto& val = st.const_value(std::get<Vid>(v));
-  return std::visit(
-      [](auto&& arg) -> float { return static_cast<float>(arg); }, val);
+  const bool is_float = ::mlx::core::issubdtype(dtype, ::mlx::core::inexact);
+  auto fill = [&](auto x) {
+    if (is_float) {
+      return Tensor(static_cast<float>(x), dtype);
+    }
+    return dtype == ::mlx::core::bool_ ? Tensor(x, dtype)
+                                       : Tensor(static_cast<int64_t>(x), dtype);
+  };
+  return std::holds_alternative<double>(v)
+      ? fill(std::get<double>(v))
+      : std::visit(fill, st.const_value(std::get<Vid>(v)));
 }
 
 inline ::mlx::core::Shape to_shape(

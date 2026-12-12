@@ -364,6 +364,9 @@ class MLXProgramBuilder:
     def to_float_or_vid(self, v: Union[float, int, Slot]) -> FloatOrVid:
         if isinstance(v, Slot):
             return FloatOrVid.from_vid(self.slot_to_vid(v))
+        if isinstance(v, int) and float(v) != v:
+            # Raising here keeps the op on the CPU, so the int is not rounded.
+            raise ValueError(f"{v} does not fit a double exactly")
         return FloatOrVid.from_literal(float(v))
 
     def to_int_or_vid_or_tid(self, v: Union[int, Slot]) -> IntOrVidOrTid:

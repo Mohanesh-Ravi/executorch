@@ -973,9 +973,6 @@ def _make_full_handler(op_name: str, fixed_fill: Optional[float]):
             if has_fill_arg
             else FloatOrVid.from_literal(fixed_fill)
         )
-        dtype = n.kwargs.get("dtype")
-        if dtype is None:
-            dtype = torch.float32
 
         out = P.make_or_get_slot(n)
         P.emit(
@@ -983,7 +980,7 @@ def _make_full_handler(op_name: str, fixed_fill: Optional[float]):
                 out=P.slot_to_tid(out),
                 shape=shape_iovs,
                 v=v,
-                scalar_type=torch_dtype_to_scalar_type(dtype),
+                scalar_type=torch_dtype_to_scalar_type(n.meta["val"].dtype),
             )
         )
         return out
@@ -4627,24 +4624,12 @@ def _scalar_tensor_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     scalar_value = args[0]
 
     out = P.make_or_get_slot(n)
-
-    # Get dtype from kwargs, default to float32
-    dtype = n.kwargs.get("dtype")
-    if dtype is None:
-        # Infer dtype from scalar type
-        if isinstance(scalar_value, bool):
-            dtype = torch.bool
-        elif isinstance(scalar_value, int):
-            dtype = torch.int64
-        else:
-            dtype = torch.float32
-
     P.emit(
         FullNode(
             out=P.slot_to_tid(out),
             shape=[],  # 0-D tensor (scalar)
             v=P.to_float_or_vid(scalar_value),
-            scalar_type=torch_dtype_to_scalar_type(dtype),
+            scalar_type=torch_dtype_to_scalar_type(n.meta["val"].dtype),
         )
     )
     return out

@@ -32,7 +32,7 @@ from executorch.exir.lowered_backend_module import LoweredBackendModule
 from executorch.exir.passes import MemoryPlanningPass
 from executorch.exir.program import get_fake_program
 from executorch.runtime import Runtime
-from torch.export import export
+from torch.export import Dim, export
 from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
 
 
@@ -231,6 +231,70 @@ class TestMLXPartitionerUnsupportedDtypes(unittest.TestCase):
                 self.assertEqual(counts.get("ScatterAddNode", 0), scatters)
                 self.assertGreater(delegates, 0)
                 self.assertEqual(err, 0)
+
+
+class TestMLXPartitionerIntFill(unittest.TestCase):
+    def test_size_fills_an_int_tensor_exactly(self):
+        # big is 16777217 at size 3, which float32 would round to 16777216.
+        # & lifts it with a FullNode, and full_like fills with it.
+        class SizeFills(nn.Module):
+            def forward(self, x, i):
+                big = x.shape[0] + 16777214
+                return i & big, torch.full_like(i, big)
+
+        model, i = SizeFills(), torch.arange(4)
+        ep = export(
+            model,
+            (torch.randn(3), i),
+            dynamic_shapes={"x": {0: Dim("n", max=16)}, "i": None},
+            strict=False,
+        )
+        program = to_edge_transform_and_lower(
+            ep, partitioner=[MLXPartitioner()]
+        ).to_executorch()
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for size in (2, 3):
+            x = torch.randn(size)
+            for out, ref in zip(method.execute([x, i]), model(x, i), strict=True):
+                self.assertTrue(torch.equal(out, ref))
+
+    def test_int_fill_a_double_cannot_hold_runs_on_the_cpu(self):
+        # A FullNode holds its fill as a double, which rounds 2^53 + 1 to 2^53.
+        class BigFill(nn.Module):
+            def forward(self, i):
+                return i + torch.full((4,), 2**53 + 1, dtype=torch.int64)
+
+        model, inputs = BigFill(), (torch.arange(4),)
+        program = _lower(model, inputs)
+        self.assertEqual(_cpu_ops(program), {"aten.full.out"})
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
+
+    def test_scalar_tensor_takes_the_default_dtype(self):
+        # Eager makes both float32, which holds them as the same number.
+        class Diff(nn.Module):
+            def forward(self, x):
+                return x + (
+                    torch.scalar_tensor(16777217) - torch.scalar_tensor(16777216)
+                )
+
+        counts, _, err = _run(Diff(), (torch.zeros(4),))
+        self.assertEqual(counts["FullNode"], 2)
+        self.assertEqual(err, 0)
+
+        # Under a float64 default it is float64, which MLX cannot hold.
+        class Add(nn.Module):
+            def forward(self, i):
+                return i + torch.scalar_tensor(1.5)
+
+        default = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            program = _lower(Add(), (torch.arange(4),))
+        finally:
+            torch.set_default_dtype(default)
+        self.assertEqual(_delegate_count(program), 0)
 
 
 class TestMLXPartitionerCpuFallback(unittest.TestCase):
