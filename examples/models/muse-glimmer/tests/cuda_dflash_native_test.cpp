@@ -551,7 +551,10 @@ void check_8da4w_encoder(
   }
 }
 
-void run_8da4w_image_fixture(const std::string& dir, bool use_dflash) {
+void run_8da4w_image_fixture(
+    const std::string& dir,
+    bool use_dflash,
+    bool device_embeddings) {
   llm::MuseGlimmerBackendConfig config;
   config.backend = "cuda";
   config.model_path = dir + "/model.pte";
@@ -565,6 +568,11 @@ void run_8da4w_image_fixture(const std::string& dir, bool use_dflash) {
   auto backend = llm::create_muse_glimmer_backend(config);
   ASSERT_TRUE(backend.ok()) << "error=" << static_cast<int>(backend.error());
   auto& executor = *backend->executor;
+  if (!use_dflash) {
+    EXPECT_EQ(
+        static_cast<cb::CudaExecutor&>(executor).embeds_on_device(),
+        device_embeddings);
+  }
   ASSERT_TRUE(executor.initialize());
   const auto sid = executor.open_session();
   ASSERT_TRUE(sid);
@@ -647,7 +655,7 @@ TEST(Cuda8da4wVision, SoloImagePrefillAndDecode) {
   }
   rt::runtime_init();
   ASSERT_NO_FATAL_FAILURE(
-      run_8da4w_image_fixture(std::string(dir) + "/solo", false));
+      run_8da4w_image_fixture(std::string(dir) + "/solo", false, true));
 }
 
 TEST(Cuda8da4wVision, DenseMaskEncoderStillRuns) {
@@ -749,8 +757,201 @@ TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
   }
   rt::runtime_init();
   const auto artifact = std::string(dir) + "/dflash2";
-  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, false));
-  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, true));
+  // DFlash exports keep host embeddings, also when served without the draft.
+  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, false, false));
+  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, true, false));
+}
+
+struct VisionSolo {
+  std::unique_ptr<cb::CudaExecutor> executor;
+  std::shared_ptr<const llm::MuseGlimmerPreparationSpec> spec;
+  std::shared_ptr<llm::MuseGlimmerModelEmbeddings> embeddings;
+  std::shared_ptr<const llm::MuseGlimmerPreparedInput> prompt;
+};
+
+// The production preparation over a Solo vision export, and a prompt with an
+// image at its start, one in its middle and one at its end that crosses the
+// boundary between two steps.
+void open_vision_solo(const std::string& dir, VisionSolo& solo) {
+  cb::CudaExecutorConfig config;
+  config.model_path = dir + "/model.pte";
+  config.data_files = {dir + "/aoti_cuda_blob.ptd"};
+  config.max_session_tokens = 48;
+  auto executor = cb::CudaExecutor::create(config);
+  ASSERT_TRUE(executor.ok());
+  solo.executor = std::move(*executor);
+  llm::MuseGlimmerBackendConfig backend;
+  backend.backend = "cuda";
+  backend.model_path = config.model_path;
+  backend.pos_embed_path = dir + "/pos_embed.bin";
+  backend.max_vision_patches = 64;
+  auto spec =
+      llm::make_cuda_preparation(*solo.executor, backend, 48, &solo.embeddings);
+  ASSERT_TRUE(spec.ok());
+  solo.spec = *spec;
+  ASSERT_TRUE(solo.executor->initialize());
+
+  Tokens tokens;
+  std::vector<llm::MuseGlimmerPlacedImage> images;
+  const auto image = [&](int width, int height, std::uint8_t pixel) {
+    const auto grid =
+        llm::muse_glimmer_image_grid(width, height, solo.spec->max_soft_tokens);
+    ASSERT_TRUE(grid.ok());
+    const auto rows = static_cast<std::size_t>(grid->soft_tokens);
+    images.push_back(
+        {{std::vector<std::uint8_t>(
+              static_cast<std::size_t>(width) * height * 3, pixel),
+          width,
+          height},
+         *grid,
+         {tokens.size(), rows}});
+    tokens.insert(tokens.end(), rows, solo.spec->patch_id);
+  };
+  const auto& s = *solo.spec;
+  image(56, 28, 40);
+  tokens.insert(tokens.end(), {11, 12, s.image_start_id});
+  image(56, 56, 200);
+  tokens.insert(tokens.end(), {s.image_end_id, 13, 14, 15, 16, 17});
+  image(28, 56, 90);
+  ASSERT_EQ(tokens.size(), 17u);
+  ASSERT_EQ(solo.executor->preferred_batch_tokens(), 16u);
+  solo.prompt = std::make_shared<const llm::MuseGlimmerPreparedInput>(
+      solo.spec, std::move(tokens), std::move(images));
+  ASSERT_TRUE(solo.executor->accepts(*solo.prompt));
+}
+
+// Every prompt row's logits from raw steps of the widest step the embedder
+// takes, with the rows embedded the way the program takes them.
+std::vector<float> prompt_logits(VisionSolo& solo) {
+  const auto total = solo.prompt->size();
+  const auto vocab = static_cast<std::size_t>(solo.spec->vocab_size);
+  std::vector<float> logits(total * vocab, NAN);
+  const auto seq = solo.executor->cache_control().seq_new();
+  EXPECT_TRUE(seq);
+  const auto width = solo.executor->preferred_batch_tokens();
+  for (std::size_t offset = 0; offset < total; offset += width) {
+    const auto size = std::min(width, total - offset);
+    const std::vector<b::Input> inputs{{0, true, offset, size, solo.prompt, 0}};
+    cb::RawTargetStep step;
+    step.tokens.assign(size, 0);
+    step.seq_ids.assign(size, seq.value_or(0));
+    for (std::size_t i = 0; i < size; ++i) {
+      step.positions.push_back(static_cast<std::int64_t>(offset + i));
+      step.logit_indices.push_back(static_cast<std::int64_t>(i));
+    }
+    if (solo.executor->embeds_on_device()) {
+      auto rows = solo.embeddings->plan(inputs);
+      EXPECT_TRUE(rows.ok());
+      if (!rows.ok()) {
+        return {};
+      }
+      step.tokens = rows->tokens;
+      std::vector<cb::EmbeddingSpan> spans;
+      for (const auto& image : rows->images) {
+        EXPECT_EQ(image.embeddings->device_type(), aten::DeviceType::CUDA);
+        spans.push_back(
+            {image.row, image.count, image.embeddings, image.source_row});
+      }
+      step.embedding_spans = std::move(spans);
+    } else {
+      auto embeddings =
+          solo.embeddings->materialize(solo.executor->module(), inputs);
+      EXPECT_TRUE(embeddings.ok());
+      if (!embeddings.ok()) {
+        return {};
+      }
+      step.embeddings = *embeddings;
+    }
+    EXPECT_TRUE(
+        solo.executor->execute_raw(step, [&](const cb::RawTargetOutput& out) {
+          EXPECT_TRUE(out.logits.device().is_cpu());
+          EXPECT_EQ(out.logits.scalar_type(), aten::ScalarType::Float);
+          for (std::size_t r = 0; r < out.selected_indices.size(); ++r) {
+            const auto row =
+                offset + step.logit_indices[out.selected_indices[r]];
+            std::memcpy(
+                logits.data() + row * vocab,
+                out.logits.const_data_ptr<float>() + r * vocab,
+                vocab * sizeof(float));
+          }
+          return true;
+        }));
+  }
+  solo.executor->cache_control().seq_rm(seq.value_or(0));
+  return logits;
+}
+
+// Prefill in the runner's step-sized slices, then greedy decode.
+Tokens generate(VisionSolo& solo, int new_tokens) {
+  auto& executor = *solo.executor;
+  const auto sid = executor.open_session();
+  EXPECT_TRUE(sid);
+  executor.set_sampling(*sid, {}, 0);
+  const auto total = solo.prompt->size();
+  const auto step = executor.preferred_batch_tokens();
+  Tokens tokens;
+  for (std::size_t offset = 0; offset < total; offset += step) {
+    const auto size = std::min(step, total - offset);
+    b::BatchOutput out;
+    EXPECT_TRUE(executor.execute(
+        {{{*sid, offset + size == total, offset, size, solo.prompt, 0}}}, out));
+    if (offset + size == total && out.outputs[0]) {
+      tokens.push_back(out.outputs[0]->tokens.at(0));
+    }
+  }
+  while (!tokens.empty() && static_cast<int>(tokens.size()) < new_tokens) {
+    b::BatchOutput out;
+    EXPECT_TRUE(executor.execute(
+        {{input(*sid, total + tokens.size() - 1, {tokens.back()})}}, out));
+    if (!out.outputs[0]) {
+      break;
+    }
+    tokens.push_back(out.outputs[0]->tokens.at(0));
+  }
+  executor.close_session(*sid);
+  return tokens;
+}
+
+// The same model exported with device embeddings (the default) and with host
+// embeddings computes the same logits for every row of an image prompt, and
+// generates the same tokens.
+TEST(Cuda8da4wVision, SoloDeviceEmbeddingsMatchHostEmbeddings) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  VisionSolo device;
+  VisionSolo host;
+  ASSERT_NO_FATAL_FAILURE(open_vision_solo(std::string(dir) + "/solo", device));
+  ASSERT_NO_FATAL_FAILURE(
+      open_vision_solo(std::string(dir) + "/solo_host", host));
+  ASSERT_TRUE(device.executor->embeds_on_device());
+  ASSERT_FALSE(host.executor->embeds_on_device());
+
+  const auto device_logits = prompt_logits(device);
+  const auto host_logits = prompt_logits(host);
+  ASSERT_EQ(device_logits.size(), host_logits.size());
+  ASSERT_FALSE(device_logits.empty());
+  // Every row ran.
+  EXPECT_TRUE(
+      std::all_of(device_logits.begin(), device_logits.end(), [](float value) {
+        return std::isfinite(value);
+      }));
+  // Two exports compile separately and can pick different kernels, so they
+  // agree to a tolerance rather than bit for bit.
+  float max_error = 0.0f;
+  float max_value = 0.0f;
+  for (std::size_t i = 0; i < host_logits.size(); ++i) {
+    max_error =
+        std::max(max_error, std::abs(device_logits[i] - host_logits[i]));
+    max_value = std::max(max_value, std::abs(host_logits[i]));
+  }
+  EXPECT_LE(max_error, 1e-3f * max_value);
+
+  const auto device_tokens = generate(device, 8);
+  EXPECT_EQ(device_tokens.size(), 8u);
+  EXPECT_EQ(device_tokens, generate(host, 8));
 }
 
 // Exercise the production factory (including metadata validation) and the real
