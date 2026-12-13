@@ -178,8 +178,8 @@ TEST_F(CudaSortRandTest, RandProducesUnitInterval) {
 }
 
 // A method loaded on device 1 runs rand on the stream installed for device 1,
-// so a capture of that stream records its kernels. The graph is not launched:
-// the generator state stays on the device of the first call.
+// so a capture of that stream records its kernels. Its kernels read generator
+// state on device 1, not the state the first call made on device 0.
 TEST_F(CudaSortRandTest, RandOnDevice1RunsOnItsStream) {
   int count = 0;
   ASSERT_EQ(cudaGetDeviceCount(&count), cudaSuccess);
@@ -210,6 +210,13 @@ TEST_F(CudaSortRandTest, RandOnDevice1RunsOnItsStream) {
   ASSERT_EQ(
       cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
   ASSERT_EQ(setCurrentCUDAStream(stream, 1), Error::Ok);
+  // Outside the capture too, so the state for device 1 is set up.
+  ASSERT_EQ(rand_on(1, &out), Error::Ok);
+  for (float value : to_host<float>(out)) {
+    ASSERT_GE(value, 0.0f);
+    ASSERT_LT(value, 1.0f);
+  }
+  EXPECT_EQ(aoti_torch_delete_tensor_object(out), Error::Ok);
   ASSERT_EQ(
       cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed),
       cudaSuccess);
