@@ -44,6 +44,7 @@ fbcode_target(
     visibility = [":cuda_dflash_native_test"],
     deps = [
         "//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor",
+        "//executorch/examples/models/muse-glimmer/vision:preprocess",
         "//executorch/extension/cuda:caller_stream",
         "//executorch/extension/llm/runner:stats",
         "//executorch/extension/tensor:tensor",

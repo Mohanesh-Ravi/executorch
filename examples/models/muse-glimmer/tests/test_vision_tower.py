@@ -11,9 +11,12 @@ Checks (CPU):
     Glimmer vision math) to bf16 tolerance, given shared random weights.
   * The forward runs on a single-tile image (identity sparse perm) and a
     multi-tile image (non-trivial sparse perm), producing the right shapes.
-  * ``torch.export(strict=True)`` traces the encoder with a dynamic num_patches.
+  * ``torch.export(strict=True)`` traces the encoder with a dynamic num_patches,
+    keeping one SDPA per layer.
 """
 
+import importlib.util
+import types
 import unittest
 
 import torch
@@ -191,6 +194,48 @@ class VisionTowerParityTest(unittest.TestCase):
                 self.assertEqual(out.dtype, dtype)
 
 
+requires_cuda_and_triton = unittest.skipUnless(
+    torch.cuda.is_available() and importlib.util.find_spec("triton") is not None,
+    "requires CUDA and Triton",
+)
+
+
+@requires_cuda_and_triton
+class VisionTowerKeyRangesTest(unittest.TestCase):
+    def test_key_range_attention_matches_dense_masks(self):
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            KeyRangeVisionEncoder,
+        )
+
+        cfg = _tiny_config()
+        model = MuseGlimmerVisionEncoder(cfg)
+        _init_random(model)
+        model.to("cuda", torch.bfloat16).eval()
+        # A 10x18 grid in 8x8 windows: six windows of 64, 64, 16, 16, 16 and 4.
+        image = torch.randn(3, 10 * cfg.patch_size, 18 * cfg.patch_size)
+        table = torch.randn(
+            cfg.pos_emb_grid_h * cfg.pos_emb_grid_w,
+            cfg.latent_dim,
+            dtype=torch.bfloat16,
+        )
+        inputs = precompute_vision_inputs(image, table, cfg)
+        self.assertEqual(
+            sorted(set((inputs.key_ranges[:, 1] - inputs.key_ranges[:, 0]).tolist())),
+            [4, 16, 64],
+        )
+        with torch.no_grad():
+            expected = model(*(t.cuda() for t in inputs.as_args()))
+            actual = KeyRangeVisionEncoder(model)(
+                *(t.cuda() for t in inputs.as_key_range_args())
+            )
+        model.forward = types.MethodType(lambda self, *args: None, model)
+        with self.assertRaises(ValueError):
+            KeyRangeVisionEncoder(model)
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=3e-2, rtol=3e-2
+        )
+
+
 class VisionTowerExportTest(unittest.TestCase):
     def test_strict_export_dynamic_patches(self):
         from torch.export import Dim, export
@@ -225,7 +270,14 @@ class VisionTowerExportTest(unittest.TestCase):
         )
         with torch.no_grad():
             ep = export(model, inputs.as_args(), dynamic_shapes=dyn, strict=True)
-        self.assertIsNotNone(ep)
+        # Backends that take the dense masks (MLX) lower every layer's SDPA.
+        self.assertEqual(
+            sum(
+                node.target == torch.ops.aten.scaled_dot_product_attention.default
+                for node in ep.graph.nodes
+            ),
+            len(model.blocks),
+        )
         # Re-run the exported program on the same inputs.
         out = ep.module()(*inputs.as_args())
         self.assertEqual(out.shape[-1], cfg.hidden_size)

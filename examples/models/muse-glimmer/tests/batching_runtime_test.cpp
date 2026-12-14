@@ -1034,7 +1034,7 @@ void unsafe_inputs() {
     require(rejected, "malformed positional-table byte length accepted");
   }
   file.resize(bytes);
-  // Invalid dimensions must fail before executing this non-program file.
+  // The runtime reads which inputs the encoder takes when it is built.
   ext::Module module(file.path());
   std::mutex execution_mutex;
   llm::MuseGlimmerVisionRuntimeConfig config;
@@ -1042,21 +1042,13 @@ void unsafe_inputs() {
   config.execution_mutex = &execution_mutex;
   config.pos_embed_path = file.path();
   config.expected_hidden_dim = 2;
-  config.max_image_dimension = 2;
-  config.max_image_pixels = 2;
-  llm::MuseGlimmerVisionRuntime runtime(config);
-  require(
-      runtime.prepare_decoded_image(nullptr, 1, 1).error() ==
-          Error::InvalidArgument,
-      "null decoded image accepted");
-  const uint8_t rgb[12] = {};
-  for (const auto& dimensions :
-       std::vector<std::pair<int32_t, int32_t>>{{0, 1}, {3, 1}, {2, 2}}) {
-    require(
-        runtime.prepare_decoded_image(rgb, dimensions.first, dimensions.second)
-                .error() == Error::InvalidArgument,
-        "invalid decoded dimensions reached preprocessing");
+  bool refused = false;
+  try {
+    llm::MuseGlimmerVisionRuntime runtime(config);
+  } catch (const std::invalid_argument&) {
+    refused = true;
   }
+  require(refused, "a vision runtime without a vision_encoder was built");
 }
 } // namespace
 

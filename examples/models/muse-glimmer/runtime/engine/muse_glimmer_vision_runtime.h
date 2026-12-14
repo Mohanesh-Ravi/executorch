@@ -52,6 +52,15 @@ struct MuseGlimmerImageGrid {
 ::executorch::runtime::Result<MuseGlimmerImageGrid>
 muse_glimmer_image_grid(int32_t width, int32_t height, int64_t max_soft_tokens);
 
+// How vision_encoder takes its attention windows: Int32 [P, 2] key ranges at
+// input 6 of eight inputs, or, in older exports, Bool [1, 1, P, P] dense masks
+// at inputs 6 and 7 of nine.
+enum class MuseGlimmerVisionAttention { kKeyRanges, kDenseMasks };
+
+// Reads it from vision_encoder's signature; InvalidProgram for any other.
+::executorch::runtime::Result<MuseGlimmerVisionAttention>
+muse_glimmer_vision_attention(const ::executorch::runtime::MethodMeta& encoder);
+
 struct PreparedMuseGlimmerImage {
   std::vector<uint16_t> embeddings;
   int64_t num_soft_tokens = 0;
@@ -98,6 +107,7 @@ class MuseGlimmerVisionRuntime final {
 
  private:
   MuseGlimmerVisionRuntimeConfig config_;
+  MuseGlimmerVisionAttention attention_;
   std::vector<float> pos_embed_table_;
 };
 
