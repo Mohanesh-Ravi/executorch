@@ -2,9 +2,19 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
+import os
+
 import torch
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
+
+
+# The quick lists run unless EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1 is set (some
+# Buck targets set it) for the full sweeps.
+def sweep(full, quick):
+    return full if EXHAUSTIVE else quick
 
 
 def shards(k, device="cpu", dtype=torch.bfloat16):
