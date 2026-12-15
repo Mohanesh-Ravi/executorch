@@ -954,6 +954,84 @@ TEST(Cuda8da4wVision, SoloDeviceEmbeddingsMatchHostEmbeddings) {
   EXPECT_EQ(device_tokens, generate(host, 8));
 }
 
+// The 8da4w fixture's draft returns candidates for its full proposal width
+// whatever it is asked for. DFlash still generates the target's greedy tokens
+// with fewer proposals per round, and for a prompt prefilled in more
+// step-sized slices than one draft takes in, which it drafts in context-only
+// rounds before its first proposal.
+TEST(Cuda8da4wVision, DFlashUsesAFullWidthDraftForEveryProposalCount) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  constexpr std::size_t kNewTokens = 8;
+  const auto path = std::string(dir) + "/dflash2";
+  std::optional<Tokens> expected;
+  for (const int n_draft : {-1, 2, 3}) {
+    SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << n_draft);
+    llm::MuseGlimmerBackendConfig config;
+    config.backend = "cuda";
+    config.model_path = path + "/model.pte";
+    config.data_path = path + "/aoti_cuda_blob.ptd";
+    config.pos_embed_path = path + "/pos_embed.bin";
+    config.max_sessions = 1;
+    config.max_session_tokens = 48;
+    config.max_vision_patches = 64;
+    config.use_dflash = n_draft > 0;
+    config.dflash_n_draft = std::max(n_draft, 0);
+    auto backend = llm::create_muse_glimmer_backend(config);
+    ASSERT_TRUE(backend.ok());
+    auto& executor = *backend->executor;
+    ASSERT_TRUE(executor.initialize());
+    const auto width = executor.preferred_batch_tokens();
+    Tokens prompt{backend->preparation->bos_id};
+    for (std::size_t i = 1; i < 2 * width + 1; ++i) {
+      prompt.push_back(11 + i % 23);
+    }
+    const auto sid = executor.open_session();
+    ASSERT_TRUE(sid);
+    executor.set_sampling(*sid, {}, 0);
+    Tokens tokens;
+    for (std::size_t offset = 0; offset < prompt.size(); offset += width) {
+      const auto size = std::min(width, prompt.size() - offset);
+      b::BatchOutput out;
+      ASSERT_TRUE(executor.execute(
+          {{input(
+              *sid,
+              offset,
+              Tokens(prompt.begin() + offset, prompt.begin() + offset + size),
+              offset + size == prompt.size())}},
+          out));
+      if (out.outputs[0]) {
+        tokens = out.outputs[0]->tokens;
+      }
+    }
+    while (!tokens.empty() && tokens.size() < kNewTokens) {
+      b::BatchOutput out;
+      ASSERT_TRUE(executor.execute(
+          {{input(*sid, prompt.size() + tokens.size() - 1, {tokens.back()})}},
+          out));
+      ASSERT_TRUE(out.outputs[0]);
+      const auto& next = out.outputs[0]->tokens;
+      tokens.insert(tokens.end(), next.begin(), next.end());
+    }
+    tokens.resize(std::min(tokens.size(), kNewTokens));
+    EXPECT_EQ(tokens.size(), kNewTokens);
+    if (config.use_dflash) {
+      const auto stats = static_cast<DFlash&>(executor).stats();
+      EXPECT_GT(stats.draft_forwards, stats.cycles);
+      EXPECT_EQ(stats.proposed, stats.cycles * n_draft);
+      EXPECT_EQ(stats.failed_batches, 0u);
+      ASSERT_TRUE(expected);
+      EXPECT_EQ(tokens, *expected);
+    } else {
+      expected = tokens;
+    }
+    executor.close_session(*sid);
+  }
+}
+
 // Exercise the production factory (including metadata validation) and the real
 // quantized candidate selector. Compare two packed owners with target-only
 // greedy decoding across repeated rounds and a sliding-window boundary.

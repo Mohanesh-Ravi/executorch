@@ -1381,20 +1381,25 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
   }
   const auto first = result->at(0).toTensor();
   std::vector<Token> picked;
+  // Candidate rows per owner. A program may return its full proposal width
+  // whatever it was asked for; this round's proposals are the first `steps`.
+  std::size_t width = 0;
   if (selector_top_k_) {
     if (!result->at(1).isTensor()) {
       return DraftStatus::Failed;
     }
     const auto scores = result->at(1).toTensor();
+    const auto rows = first.dim() == 3 ? first.size(1) : 0;
     if (!dense(first) || first.scalar_type() != aten::ScalarType::Long ||
         first.dim() != 3 || first.size(0) != static_cast<int>(owners.size()) ||
-        first.size(1) != steps || first.size(2) != selector_top_k_ ||
+        rows < steps || rows > block_ - 1 || first.size(2) != selector_top_k_ ||
         !dense(scores) || scores.scalar_type() != aten::ScalarType::Float ||
         scores.dim() != 4 || scores.size(0) != first.size(0) ||
-        scores.size(1) != steps || scores.size(2) != selector_top_k_ ||
+        scores.size(1) != rows || scores.size(2) != selector_top_k_ ||
         scores.size(3) != selector_top_k_) {
       return DraftStatus::Failed;
     }
+    width = static_cast<std::size_t>(rows);
     if (proposals) {
       if (first.device_type() != aten::DeviceType::CUDA ||
           scores.device_type() != aten::DeviceType::CUDA) {
@@ -1408,7 +1413,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
       const auto ids = sampled->at(0).toTensor();
       if (!dense(ids) || ids.scalar_type() != aten::ScalarType::Long ||
           ids.dim() != 2 || ids.size(0) != first.size(0) ||
-          ids.size(1) != steps) {
+          ids.size(1) != rows) {
         return DraftStatus::Failed;
       }
       picked.resize(ids.numel());
@@ -1418,7 +1423,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
       const auto vocab = static_cast<Token>(target_->vocab_size());
       auto first_nonfinite = picked.size();
       for (std::size_t i = 0; i < picked.size(); ++i) {
-        if (picked[i] >= vocab) {
+        if (i % width < static_cast<std::size_t>(steps) && picked[i] >= vocab) {
           // dflash2_sample_argmax returns signed -1 for a non-finite score row.
           if (picked[i] != static_cast<Token>(-1)) {
             return DraftStatus::Failed;
@@ -1432,8 +1437,8 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
             "%s: non-finite draft score for session %" PRId64
             " at proposal %zu; failing the current batch",
             df::kDFlash2Sample,
-            owners[first_nonfinite / steps],
-            first_nonfinite % steps + 1);
+            owners[first_nonfinite / width],
+            first_nonfinite % width + 1);
         return DraftStatus::NonFiniteScore;
       }
     }
@@ -1455,7 +1460,7 @@ MuseGlimmerCudaDFlashExecutor::DraftStatus MuseGlimmerCudaDFlashExecutor::draft(
   if (proposals) {
     proposals->clear();
     for (std::size_t i = 0; i < owners.size(); ++i) {
-      const auto offset = selector_top_k_ ? i * steps : i * block_ + 1;
+      const auto offset = selector_top_k_ ? i * width : i * block_ + 1;
       proposals->emplace_back(
           picked.begin() + offset, picked.begin() + offset + proposals_);
     }
