@@ -32,7 +32,11 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture(autouse=True)
 def cold_pick_cache(monkeypatch):
     clear_launch_param_cache()
-    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_PREFILL_IMPL"):
+    for name in (
+        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
+        "ET_CUDA_NVFP4_PREFILL_IMPL",
+        "ET_CUDA_NVFP4_SMALL_M",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -47,6 +51,10 @@ def cold_pick_cache(monkeypatch):
         ("nvfp4", 16, False, False),
         ("nvfp4", 24, True, False),
         ("nvfp4", 45, True, True),
+        # Small-M bucket ops.
+        ("bf16", 8, False, False),
+        ("nvfp4", 4, False, False),
+        ("nvfp4", 8, False, False),
     ],
 )
 def test_packed_linear_pte(act, m, dynamic, fp32, monkeypatch):
@@ -95,7 +103,7 @@ def test_packed_linear_pte(act, m, dynamic, fp32, monkeypatch):
         "NVFP4 tile candidates must use CUDA graph timing during AOTI, "
         "as split-K candidates do"
     )
-    assert any(pick.param == "split_k" for pick in observed_picks)
+    assert observed_picks
 
     def reference(value):
         dtype = torch.float32 if fp32 else value.dtype

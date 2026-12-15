@@ -499,7 +499,10 @@ projections are fused (one global scale per row where the shards differ).
 Every NVFP4 linear quantizes its activations to NVFP4: natively on SM120,
 through an exact emulation (quantize-dequantize onto the NVFP4 grid, then the
 BF16-activation kernels with the global scale in FP32) elsewhere, so every GPU
-computes with the same activation values. A weight's `act_per_tensor_scale`
+computes with the same activation values. Linears with 2..16 rows (static, or
+dynamic bounded by 16) take the small-M bucket kernels, except decode-size
+ones on SM120 (`ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off).
+A weight's `act_per_tensor_scale`
 (the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
 NVFP4 activations) makes that scale static; without one, activations are
 scaled per row. A fused attention group whose shards carry different
