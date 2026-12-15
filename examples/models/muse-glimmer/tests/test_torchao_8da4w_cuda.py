@@ -727,15 +727,19 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 self._assert_shared_decoder_weights(token, prefill, embed, draft)
                 self.assertTrue(os.path.isfile(os.path.join(out, "aoti_cuda_blob.ptd")))
                 self._assert_decoder_outputs(program, with_draft)
-                # DFlash keeps host embeddings; Solo assembles them on the device.
-                assert_embedding_residency(self, program, device=not with_draft)
+                assert_embedding_residency(self, program, device=True)
         if native_dir:
-            # The host-embedding ABI of the same Solo model, for the native
-            # comparison and as an older program.
-            out = os.path.join(native_dir, "solo_host")
-            os.makedirs(out, exist_ok=True)
-            program = self._export(out, False, serving=True, device_embeddings=False)
-            assert_embedding_residency(self, program, device=False)
+            # The host-embedding ABI of the same models, for the native
+            # comparison and as older programs.
+            for with_draft in (False, True):
+                out = os.path.join(
+                    native_dir, "dflash2_host" if with_draft else "solo_host"
+                )
+                os.makedirs(out, exist_ok=True)
+                program = self._export(
+                    out, with_draft, serving=True, device_embeddings=False
+                )
+                assert_embedding_residency(self, program, device=False)
 
     @staticmethod
     def _delegate(program, method):
@@ -778,6 +782,15 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 taps = plan.values[plan.outputs[1]].val
                 self.assertEqual(tuple(taps.sizes), (1, width, 2 * CONFIG.dim))
                 self.assertEqual(taps.scalar_type, ScalarType.BFLOAT16)
+                # The drafter reads the image steps' taps where it reads the
+                # token steps'.
+                token = plans["forward_1"].values[plans["forward_1"].outputs[1]].val
+                self.assertIsNotNone(taps.extra_tensor_info)
+                self.assertIsNotNone(token.extra_tensor_info)
+                self.assertEqual(
+                    taps.extra_tensor_info.device_type,
+                    token.extra_tensor_info.device_type,
+                )
 
     @staticmethod
     def _export(out, with_draft, *, serving=False, device_embeddings=True):
@@ -1047,58 +1060,91 @@ class Cuda8da4wValidationTest(unittest.TestCase):
         target, draft = torch.nn.Identity(), torch.nn.Identity()
         vision, table = object(), object()
         draft_config = types.SimpleNamespace(selector_top_k=0, conv_kernel_size=0)
+        for host_embeddings in (False, True):
+            with self.subTest(host_embeddings=host_embeddings):
+                argv = [
+                    "export_dflash",
+                    "--target-torchao",
+                    "target",
+                    "--draft-gguf",
+                    "draft.gguf",
+                    "--backend",
+                    "cuda",
+                    "--use-offgraph-kv-cache",
+                    "--mmproj",
+                    "vision.gguf",
+                    "--max-vision-patches",
+                    "64",
+                    "--kv-layout",
+                    "sequence",
+                    "--max-kv-seqs",
+                    "1",
+                ] + (["--host-embeddings"] if host_embeddings else [])
+                with (
+                    patch("sys.argv", argv),
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch.object(
+                        checkpoint_loader,
+                        "load_torchao_model",
+                        return_value=(target, CONFIG),
+                    ) as load_target,
+                    patch.object(
+                        dflash_loader,
+                        "read_dflash_gguf_config",
+                        return_value=draft_config,
+                    ),
+                    patch.object(
+                        dflash_loader,
+                        "load_dflash_gguf",
+                        return_value=(draft, draft_config),
+                    ),
+                    patch.object(
+                        checkpoint_loader,
+                        "load_mmproj_vision_model",
+                        return_value=(vision, table, None),
+                    ) as load_vision,
+                    patch.object(export_solo, "export_cuda_batching") as export,
+                ):
+                    export_dflash.main()
+                self.assertEqual(load_target.call_args.args, ("target",))
+                self.assertTrue(load_target.call_args.kwargs["defer_runtime_buffers"])
+                load_vision.assert_called_once_with(
+                    "vision.gguf", backend="cuda", activation_dtype=torch.bfloat16
+                )
+                export.assert_called_once()
+                self.assertEqual(export.call_args.args[:2], (target, CONFIG))
+                kwargs = export.call_args.kwargs
+                self.assertIs(kwargs["dflash_draft"], draft)
+                self.assertIs(kwargs["vision_model"], vision)
+                self.assertIs(kwargs["pos_embed_table"], table)
+                self.assertEqual(kwargs["max_vision_patches"], 64)
+                self.assertEqual(kwargs["kv_layout"], "sequence")
+                self.assertEqual(kwargs["max_kv_seqs"], 1)
+                self.assertEqual(kwargs["device_embeddings"], not host_embeddings)
+
+    def test_dflash_host_embeddings_needs_a_cuda_batching_vision_export(self):
+        from executorch.examples.models.muse_glimmer.export import export_dflash
+
         argv = [
             "export_dflash",
-            "--target-torchao",
-            "target",
+            "--target-gguf",
+            "target.gguf",
             "--draft-gguf",
             "draft.gguf",
             "--backend",
             "cuda",
             "--use-offgraph-kv-cache",
-            "--mmproj",
-            "vision.gguf",
-            "--max-vision-patches",
-            "64",
-            "--kv-layout",
-            "sequence",
-            "--max-kv-seqs",
-            "1",
+            "--host-embeddings",
         ]
+        stderr = io.StringIO()
         with (
             patch("sys.argv", argv),
             patch("torch.cuda.is_available", return_value=True),
-            patch.object(
-                checkpoint_loader, "load_torchao_model", return_value=(target, CONFIG)
-            ) as load_target,
-            patch.object(
-                dflash_loader, "read_dflash_gguf_config", return_value=draft_config
-            ),
-            patch.object(
-                dflash_loader, "load_dflash_gguf", return_value=(draft, draft_config)
-            ),
-            patch.object(
-                checkpoint_loader,
-                "load_mmproj_vision_model",
-                return_value=(vision, table, None),
-            ) as load_vision,
-            patch.object(export_solo, "export_cuda_batching") as export,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit),
         ):
             export_dflash.main()
-        self.assertEqual(load_target.call_args.args, ("target",))
-        self.assertTrue(load_target.call_args.kwargs["defer_runtime_buffers"])
-        load_vision.assert_called_once_with(
-            "vision.gguf", backend="cuda", activation_dtype=torch.bfloat16
-        )
-        export.assert_called_once()
-        self.assertEqual(export.call_args.args[:2], (target, CONFIG))
-        kwargs = export.call_args.kwargs
-        self.assertIs(kwargs["dflash_draft"], draft)
-        self.assertIs(kwargs["vision_model"], vision)
-        self.assertIs(kwargs["pos_embed_table"], table)
-        self.assertEqual(kwargs["max_vision_patches"], 64)
-        self.assertEqual(kwargs["kv_layout"], "sequence")
-        self.assertEqual(kwargs["max_kv_seqs"], 1)
+        self.assertIn("--host-embeddings needs", stderr.getvalue())
 
 
 if __name__ == "__main__":

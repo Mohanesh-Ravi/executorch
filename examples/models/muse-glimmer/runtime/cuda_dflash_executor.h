@@ -229,6 +229,9 @@ struct CudaDFlashStats {
   // Actual CUDA transfers, excluding static padding and CPU-resident taps.
   std::uint64_t hidden_rows_d2h = 0, hidden_bytes_d2h = 0;
   std::uint64_t hidden_rows_d2d = 0, hidden_bytes_d2d = 0;
+  // Rows of prepared target steps in batches that completed, assembled in
+  // device or host memory.
+  std::uint64_t embedded_rows_device = 0, embedded_rows_host = 0;
   std::uint64_t cycles = 0; // per-owner verification cycles
   std::uint64_t proposed = 0;
   std::uint64_t accepted = 0;
@@ -353,8 +356,6 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::size_t row_bytes_;
   batching::SessionId next_session_ = 1;
   std::unordered_map<batching::SessionId, State> sessions_;
-  // Null for a text-only program.
-  std::shared_ptr<MuseGlimmerModelEmbeddings> embeddings_;
   CudaDFlashStats stats_;
   cuda_dflash_detail::HiddenSnapshot verification_hidden_;
   cuda_dflash_detail::DeviceStaging verify_inputs_;

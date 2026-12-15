@@ -817,15 +817,8 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
           config.bos_id < static_cast<std::uint64_t>(target->vocab_size()),
       InvalidProgram,
       "Muse Glimmer DFlash vocabulary cannot hold its special tokens");
-  // Prepared target steps carry host embeddings.
-  ET_CHECK_OR_RETURN_ERROR(
-      !target->embeds_on_device(),
-      NotSupported,
-      "Muse Glimmer DFlash: the target's %s takes device inputs",
-      cb::kEmbeddingsMethod);
-  std::shared_ptr<MuseGlimmerModelEmbeddings> embeddings;
   ET_ASSIGN_OR_RETURN(
-      spec, make_cuda_preparation(*target, config, max_context, &embeddings));
+      spec, make_cuda_preparation(*target, config, max_context, nullptr));
   auto executor = std::unique_ptr<MuseGlimmerCudaDFlashExecutor>(
       new MuseGlimmerCudaDFlashExecutor(
           std::move(target),
@@ -839,7 +832,6 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
           max_context,
           hidden_width,
           static_cast<int>(top_k)));
-  executor->embeddings_ = std::move(embeddings);
   return MuseGlimmerBackend{std::move(executor), std::move(spec)};
 }
 
@@ -1630,7 +1622,7 @@ bool MuseGlimmerCudaDFlashExecutor::fail_batch(
 
 bool MuseGlimmerCudaDFlashExecutor::accepts(
     const batching::PreparedInput& input) const {
-  return embeddings_ && embeddings_->accepts(input);
+  return target_->accepts(input);
 }
 
 bool MuseGlimmerCudaDFlashExecutor::execute(
@@ -1721,14 +1713,11 @@ bool MuseGlimmerCudaDFlashExecutor::execute(
               ? static_cast<std::int64_t>(step.tokens.size()) - 1
               : -1);
     }
-    if (prepared_step) {
-      auto embeddings =
-          embeddings_->materialize(target_->module(), batch.inputs);
-      if (!embeddings.ok()) {
-        ET_LOG(Error, "CUDA DFlash: could not embed the prepared inputs");
-        return reject_batch();
-      }
-      step.embeddings = std::move(*embeddings);
+    // Images are encoded here, so a failure leaves both caches untouched.
+    if (prepared_step &&
+        target_->embed_inputs(batch.inputs, step) != Error::Ok) {
+      ET_LOG(Error, "CUDA DFlash: could not embed the prepared inputs");
+      return reject_batch();
     }
     // All inputs are validated before either cache is truncated.
     for (const auto& item : rewinds) {
@@ -1779,6 +1768,10 @@ bool MuseGlimmerCudaDFlashExecutor::execute(
           state.pending = tokens.back();
         }
       }
+    }
+    if (prepared_step) {
+      (step.embedding_spans ? stats_.embedded_rows_device
+                            : stats_.embedded_rows_host) += step.tokens.size();
     }
     ++stats_.executions;
     return true;

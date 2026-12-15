@@ -240,12 +240,15 @@ def export_dflash(
     max_kv_seqs: int = 4,
     *,
     target_torchao: str | None = None,
+    device_embeddings: bool = True,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
     draft. TorchAO targets require BF16 activations and an off-graph KV cache.
-    Supplying ``mmproj`` adds the ordinary target vision encoder.
+    Supplying ``mmproj`` adds the ordinary target vision encoder. A CUDA
+    off-graph export assembles image prompts on the device unless
+    ``device_embeddings`` is False.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
     if (draft_gguf is None) == (draft_mlx is None):
@@ -349,6 +352,7 @@ def export_dflash(
             max_vision_patches=max_vision_patches,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            device_embeddings=device_embeddings,
         )
         return
 
@@ -1296,6 +1300,13 @@ def main() -> None:
 
     add_kv_layout_arguments(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
+    parser.add_argument(
+        "--host-embeddings",
+        action="store_true",
+        help="CUDA with --use-offgraph-kv-cache and --mmproj: assemble image "
+        "prompt embeddings on the host, as older exports do, so runtimes "
+        "without on-device assembly can serve the export's image prompts.",
+    )
     common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
     logging.basicConfig()
@@ -1317,6 +1328,13 @@ def main() -> None:
         parser.error("MLX checkpoint directories are only supported by --backend mlx.")
     if args.backend == "cuda" and activation_dtype != torch.bfloat16:
         parser.error("The CUDA DFlash path currently requires bfloat16 activations.")
+    if args.host_embeddings and not (
+        args.backend == "cuda" and args.use_offgraph_kv_cache and args.mmproj
+    ):
+        parser.error(
+            "--host-embeddings needs --backend cuda, --use-offgraph-kv-cache and "
+            "--mmproj."
+        )
 
     export_dflash(
         target_gguf=args.target_gguf,
@@ -1338,6 +1356,7 @@ def main() -> None:
         forward_sizes=[int(n) for n in args.forward_sizes.split(",") if n],
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        device_embeddings=not args.host_embeddings,
     )
 
 

@@ -277,13 +277,13 @@ the model. The resulting export can serve both text-only and image requests;
 a separate text-only export is not required. A CUDA off-graph export's encoder
 takes each patch's attention window instead of two dense patch-by-patch masks,
 so it needs a runtime that passes them; the runtime still serves older exports.
-CUDA solo exports also keep image prompt embeddings on the GPU: the runtime
-splices the vision encoder's rows and the text embeddings in device memory.
-CUDA DFlash exports and older CUDA exports assemble them on the host; the
-runtime picks the path from the export. Serve a new CUDA solo export with a
-runtime built from the same version: older runtimes cannot run its image
-prompts. `--host-embeddings` exports a CUDA solo program that assembles them
-on the host instead.
+CUDA solo and DFlash exports also keep image prompt embeddings on the GPU: the
+runtime splices the vision encoder's rows and the text embeddings in device
+memory. Older CUDA exports assemble them on the host; the runtime picks the
+path from the export. Serve a new CUDA export with a runtime built from the same
+version: older runtimes cannot run its image prompts. `--host-embeddings`
+exports a CUDA solo or DFlash program that assembles them on the host
+instead.
 
 On CUDA, a TorchAO 8da4w checkpoint can also be used with `--mmproj`:
 use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`

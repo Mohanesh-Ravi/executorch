@@ -473,10 +473,10 @@ def export_cuda_batching(  # noqa: C901
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
-    ``forward_from_embeddings`` over the same cache and weights. Without a
-    DFlash draft and unless ``device_embeddings`` is False, image prompts are
-    assembled in device memory (see ``device_residency``); runtimes fall back
-    to host assembly for programs exported otherwise.
+    ``forward_from_embeddings`` over the same cache and weights. Unless
+    ``device_embeddings`` is False, image prompts are assembled in device
+    memory (see ``device_residency``); runtimes fall back to host assembly for
+    programs exported otherwise.
 
     Returns the ExecutorchProgramManager so callers can inspect it.
     """
@@ -535,8 +535,7 @@ def export_cuda_batching(  # noqa: C901
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
-    # The DFlash runtime feeds the target host embeddings.
-    device_embeddings = device_embeddings and has_vision and dflash_draft is None
+    device_embeddings = device_embeddings and has_vision
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
