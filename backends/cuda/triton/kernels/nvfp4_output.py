@@ -12,11 +12,12 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 NVFP4_DECODE_MAX_ROWS = 4
 # Under ET_CUDA_NVFP4_PREFILL_IMPL=auto (see nvfp4_dispatch._dequant_prefill),
-# without native FP4 and with input-dtype output, a prefill M statically <= this
-# (inclusive) keeps the fused kernels; any other M (including a dynamic M with
-# a larger upper bound) takes whole-weight dequant + matmul. Both compute with
+# without native FP4 and with input-dtype output, a static prefill M <= the
+# first, or a dynamic M bounded by the second (both inclusive), keeps the fused
+# kernels; any other M takes whole-weight dequant + matmul. Both compute with
 # the weight's activation dtype.
-NVFP4_FUSED_PREFILL_MAX_ROWS = 64
+NVFP4_FUSED_PREFILL_MAX_ROWS = 128
+NVFP4_FUSED_PREFILL_MAX_DYNAMIC_ROWS = 64
 
 
 @torch._dynamo.assume_constant_result

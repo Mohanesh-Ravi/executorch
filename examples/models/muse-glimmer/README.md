@@ -506,9 +506,13 @@ and so do the attention projections by default.
 `mxfp8` runs them on MXFP8 activations (E4M3 with one power-of-two
 scale per 32 elements) and the block-scaled MXFP8 MMA, with the NVFP4 weight
 tiles requantized to MXFP8 in registers, at every M (emulated on that grid
-without native MX). Linears with 2..16 rows (static, or
-dynamic bounded by 16) take the small-M bucket kernels, except decode-size
-ones on SM120 (`ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off).
+without native MX). Linears with 2..64 rows (static, or
+dynamic bounded by 64) take the small-M bucket kernels, except on SM120
+NVFP4-activation linears above 16 rows, which keep the native NVFP4 GEMM, and
+NVFP4-activation gate/up projections with BF16 inputs above 4 rows, which keep
+the fused native gate/up kernel; `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32` and
+`ET_CUDA_NVFP4_PREFILL_IMPL=dequant` also keep linears above 4 rows off them
+(`ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off).
 A weight's `act_per_tensor_scale`
 (the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
 NVFP4 activations) makes that scale static; without one, activations are
@@ -537,8 +541,8 @@ activations and the LM head BF16 activations. Like `mxfp8`, `mxfp8_prefill`
 needs an SM120 export GPU and fails before tracing on any other.
 
 Without native FP4 (below SM120, and on ROCm), each NVFP4 prefill linear whose
-M is not statically at most 64 compiles to whole-weight dequant + matmul by
-default. That is decided per linear from its M bound at export: the decoder
+M is not statically at most 128 (a dynamic M: not bounded by 64) compiles to
+whole-weight dequant + matmul by default. That is decided per linear from its M bound at export: the decoder
 linears of a dynamic-M prefill method dequantize, while its LM head over at
 most 64 selected rows stays fused. The fused gate/up projection is the
 exception: its single-rounding SiLU-gating needs FP32 projections, which the

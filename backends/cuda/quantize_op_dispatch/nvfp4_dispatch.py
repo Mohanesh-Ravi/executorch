@@ -42,17 +42,17 @@ The environment fixes the rest of the policy when the model is traced
 
 * ``ET_CUDA_NVFP4_PREFILL_OUTPUT``: ``input`` (default) keeps the activation
   dtype; ``fp32`` returns FP32 from prefill linears (M not statically <= 4).
-* ``ET_CUDA_NVFP4_PREFILL_IMPL``: for M not statically <= 64, ``auto``
-  (default) uses the fused kernels with native FP4 (SM120+) and whole-weight
-  dequant + matmul otherwise (including ROCm); ``kernel`` / ``dequant`` force
-  one for any M not statically <= 4. The FP32 prefill output policy,
-  FP32-output requests (the gated projections, whose SiLU-gating rounds once)
-  and FP16 activations of ``nvfp4`` weights always take the fused kernels.
-  Both implementations compute with the weight's activation dtype
-  (``nvfp4``: the dequant route dequantizes the activations with the global
-  scale folded into each block's factor, as a fake-quantized reference does,
-  and the matmul rounds once), so this is a choice between same-precision
-  implementations. It is made per linear at export, from that linear's M
+* ``ET_CUDA_NVFP4_PREFILL_IMPL``: for M not statically <= 128 (64 for a
+  dynamic M), ``auto`` (default) uses the fused kernels with native FP4
+  (SM120+) and whole-weight dequant + matmul otherwise (including ROCm);
+  ``kernel`` / ``dequant`` force one for any M not statically <= 4. The FP32
+  prefill output policy, FP32-output requests (the gated projections, whose
+  SiLU-gating rounds once) and FP16 activations of ``nvfp4`` weights always
+  take the fused kernels. Both implementations compute with the weight's
+  activation dtype (``nvfp4``: the dequant route dequantizes the activations
+  with the global scale folded into each block's factor, as a fake-quantized
+  reference does, and the matmul rounds once), so this is a choice between
+  same-precision implementations. It is made per linear at export, from that linear's M
   bound (so one method can mix both: a dynamic method's LM head over at most
   64 selected rows stays fused), and ``auto`` assumes a dynamic-M method is
   exported with its largest M as the example, as the Muse Glimmer and Gemma 4
@@ -64,12 +64,14 @@ The environment fixes the rest of the policy when the model is traced
   to every method traced in the process; set ``kernel`` to keep the fused
   kernels for all of them.
 * ``ET_CUDA_NVFP4_SMALL_M``: ``1`` (default) routes linears whose M is in
-  2..16 (static, or dynamic with an upper bound <= 16) to the small-M bucket
-  ops of their activation dtype (``triton::nvfp4_nvfp4_small_m_m{B}`` /
-  ``triton::nvfp4_bf16_small_m_m{B}``, which time same-precision kernels and
-  split-K); with native FP4, M <= 4 keeps the decode ops, and the FP32
-  prefill output policy and an explicit ``ET_CUDA_NVFP4_PREFILL_IMPL=dequant``
-  keep M 5..16 off them. ``0`` keeps the decode and prefill ops.
+  2..64 (static, or dynamic with an upper bound <= 64) to the small-M bucket
+  ops of their activation dtype (``triton::nvfp4_<act>_small_m_m{B}``, which
+  time same-precision kernels and split-K); with native FP4, ``nvfp4``
+  weights above 16 rows keep the native NVFP4 GEMM and BF16 gated gate/up
+  projections of ``nvfp4`` weights above 4 rows the fused
+  ``triton::nvfp4_nvfp4_gate_up``, and the FP32 prefill output policy and an
+  explicit ``ET_CUDA_NVFP4_PREFILL_IMPL=dequant`` keep M 5..64 off them. ``0``
+  keeps the decode and prefill ops.
 """
 
 import math
@@ -90,6 +92,7 @@ from executorch.backends.cuda.quantize_op_dispatch._gemm_family_dispatch import 
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_output import (
     NVFP4_DECODE_MAX_ROWS,
+    NVFP4_FUSED_PREFILL_MAX_DYNAMIC_ROWS,
     NVFP4_FUSED_PREFILL_MAX_ROWS,
     nvfp4_prefill_fp32_enabled,
     nvfp4_prefill_impl,
@@ -227,10 +230,12 @@ def _dequant_prefill(flat, w, output_dtype, impl):
     ``nvfp4_silu_mul`` measured eagerly).
 
     auto (default): only without native FP4 (SM120+) and for M not statically
-    <= ``NVFP4_FUSED_PREFILL_MAX_ROWS``, where the dense matmul beats
-    in-register dequant for dynamic M (measured; static M above it was not);
-    smaller M keep the fused kernels, which read the packed weight once.
-    Decided per linear at export, from its M's upper bound.
+    <= 128 (a dynamic M: not bounded by 64; the 65..128 static bound was
+    measured on A100 at static M only), where the dense matmul beats
+    in-register dequant (A100, Muse Glimmer's linears: the fused kernel is
+    about 1.2x faster at a static M of 128, dequant + matmul 1.3-2x faster at
+    256 and 512); smaller M keep the fused kernels, which read the packed
+    weight once. Decided per linear at export, from its M's upper bound.
     """
     rows = flat.shape[0]
     fp16_nvfp4 = w.act_dtype == "nvfp4" and flat.dtype == torch.float16
@@ -241,9 +246,12 @@ def _dequant_prefill(flat, w, output_dtype, impl):
     ):
         return False
     if impl == "auto":
-        return not _has_native_fp4() and not statically_known_true(
-            rows <= NVFP4_FUSED_PREFILL_MAX_ROWS
+        bound = (
+            NVFP4_FUSED_PREFILL_MAX_ROWS
+            if isinstance(rows, int)
+            else NVFP4_FUSED_PREFILL_MAX_DYNAMIC_ROWS
         )
+        return not _has_native_fp4() and not statically_known_true(rows <= bound)
     return impl == "dequant"
 
 
@@ -310,21 +318,33 @@ def _reference_linear(flat, w, dtype):
     return (out if g is None else out * g[:, None]).to(dtype)
 
 
+_NATIVE_SMALL_M_MAX_ROWS = 16
+
+
 def _small_m_op(act, w, output_dtype, policy, result_dtype=None):
     """The small-M bucket op of ``w``'s activation dtype and its arguments for
     this linear, or None.
 
-    Takes M in 2..16 (static or bounded) when ``ET_CUDA_NVFP4_SMALL_M`` is on;
-    with native FP4, decode-size M keeps the decode ops (equal or faster than
-    the buckets on an RTX 5090 at M = 2..4); the FP32 prefill output policy
-    and an explicit dequant prefill keep M 5..16 off them.
+    Takes M in 2..64 (static or bounded) when ``ET_CUDA_NVFP4_SMALL_M`` is on;
+    the FP32 prefill output policy and an explicit dequant prefill keep M
+    5..64 off them. With native FP4, ``nvfp4`` weights above 16 rows keep the
+    native NVFP4 GEMM: about 1.8x faster than the 64-row bucket at the Muse
+    Glimmer shapes on an RTX 5090, and within a few percent of the 32-row
+    bucket. Elsewhere the buckets replace the FP32-decode tile (A100, Muse
+    Glimmer linears at M = 32 / 64: 1.5x; RTX 5090 weight-only at M = 17 / 32
+    / 64: 1.25-1.28x).
     """
     rows = act.shape[0]
+    native_nvfp4_prefill = (
+        w.act_dtype == "nvfp4"
+        and _has_native_fp4()
+        and not statically_known_true(rows <= _NATIVE_SMALL_M_MAX_ROWS)
+    )
     if (
         not policy.small_m
         or output_dtype is not None
+        or native_nvfp4_prefill
         or statically_known_true(rows <= 1)
-        or (statically_known_true(rows <= NVFP4_DECODE_MAX_ROWS) and _has_native_fp4())
         or _dequant_prefill(act, w, output_dtype, policy.prefill_impl)
     ):
         return None
