@@ -273,6 +273,14 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool embeds_on_device() const {
     return embeddings_method_ && embeddings_method_->device_inputs;
   }
+  // Engine-thread only. Fills `step`'s decoder inputs for `inputs`, the
+  // step's rows in order, as execute() does, for a model adapter that runs
+  // prepared inputs through execute_raw: the installed embedder's plan
+  // (tokens and spans) for a device-input kEmbeddingsMethod, its host rows
+  // otherwise. `step.tokens` holds one token per row of `inputs` on entry.
+  ::executorch::runtime::Error embed_inputs(
+      const std::vector<llm_batching::Input>& inputs,
+      RawTargetStep& step);
 
   // Engine-thread-only raw access for model adapters. Output storage is
   // borrowed until the callback returns: copy/consume every needed output

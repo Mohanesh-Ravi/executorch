@@ -30,6 +30,12 @@ drives. All use the cell layout except ``sequence``:
 - ``embeddings_refused/``: ``embeddings_device``'s program rewritten into ones
   CudaExecutor::create() refuses (see ``REFUSED``), plus an unchanged rewrite
   it accepts; they use ``embeddings_device``'s data file.
+- ``taps_host/`` and ``taps_device/``: the embeddings artifacts' methods with
+  every forward also returning each token's last hidden state as taps, the
+  second output a drafter reads, taking host and device embeddings; and
+  ``taps_untapped/``, ``taps_narrow/`` and ``taps_float/``, whose
+  ``forward_from_embeddings`` returns no taps, half of them, or them in
+  float32, which CudaExecutor::create() refuses.
 
 Each has ``expected.txt``: one ``prompt;continuation`` line per prompt, the
 greedy continuation computed eagerly with the neutral reference cache.
@@ -95,6 +101,9 @@ class ToyDecoder(nn.Module):
         return self.from_embeddings(self.embed(tokens), input_pos, logits_to_keep)
 
     def from_embeddings(self, x, input_pos, logits_to_keep):
+        return self.head(self.hidden(x, input_pos)[:, logits_to_keep, :])[0].float()
+
+    def hidden(self, x, input_pos):
         length = x.shape[1]
         position = input_pos.reshape(-1, 1)
         for layer in range(len(WINDOWS)):
@@ -105,7 +114,30 @@ class ToyDecoder(nn.Module):
                 q, k, v, position, layer, HEAD_DIM**-0.5, q.dtype
             )
             x = x + self.o[layer](y.transpose(1, 2).reshape(1, length, -1))
-        return self.head(x[:, logits_to_keep, :])[0].float()
+        return x
+
+
+class TappedForward(nn.Module):
+    """A forward that also returns every token's last hidden state as taps;
+    ``taps`` "narrow" returns half of each row instead, "float" a float32
+    copy."""
+
+    def __init__(self, model: ToyDecoder, embedded: bool, taps: str = "full") -> None:
+        super().__init__()
+        self.model = model
+        self.embedded = embedded
+        self.taps = taps
+
+    def forward(self, x, input_pos, logits_to_keep):
+        hidden = self.model.hidden(
+            x if self.embedded else self.model.embed(x), input_pos
+        )
+        logits = self.model.head(hidden[:, logits_to_keep, :])[0].float()
+        if self.taps == "narrow":
+            return logits, hidden[..., : DIM // 2]
+        if self.taps == "float":
+            return logits, hidden.float()
+        return logits, hidden
 
 
 class EmbedText(nn.Module):
@@ -226,6 +258,22 @@ ARTIFACTS = {
         "embeddings": "device",
         "device_sampling": True,
     },
+    "taps_host": {"static": (1, 4), "min_rows": 5, "embeddings": "host", "taps": True},
+    "taps_device": {
+        "static": (1, 4),
+        "min_rows": 5,
+        "embeddings": "device",
+        "taps": True,
+    },
+    **{
+        f"taps_{taps}": {
+            "static": (1,),
+            "min_rows": 5,
+            "embeddings": "device",
+            "taps": taps,
+        }
+        for taps in ("untapped", "narrow", "float")
+    },
 }
 
 
@@ -240,6 +288,7 @@ def export(
     new_tokens: int = NEW_TOKENS,
     max_seqs: int | None = None,
     embeddings: str | None = None,
+    taps: bool | str = False,
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -289,13 +338,14 @@ def export(
     width = Dim("width", min=widest_static, max=max_step)
     rows = Dim("rows", min=min_rows, max=max_step)
     programs = {}
+    token_forward = TappedForward(model, embedded=False) if taps else model
     with torch.no_grad():
         for n in static_widths:
             programs[f"forward_{n}"] = torch.export.export(
-                model, inputs(n), strict=True
+                token_forward, inputs(n), strict=True
             )
         programs["forward_others"] = torch.export.export(
-            model,
+            token_forward,
             inputs(max_step),
             dynamic_shapes=({1: width}, {0: width}, {0: rows}),
             strict=True,
@@ -303,7 +353,13 @@ def export(
         if embeddings:
             embedded = Dim("embedded", min=min_rows, max=max_step)
             programs["forward_from_embeddings"] = torch.export.export(
-                ForwardFromEmbeddings(model),
+                (
+                    ForwardFromEmbeddings(model)
+                    if not taps or taps == "untapped"
+                    else TappedForward(
+                        model, embedded=True, taps="full" if taps is True else taps
+                    )
+                ),
                 (
                     torch.zeros(1, max_step, DIM, dtype=torch.bfloat16),
                     torch.arange(max_step, **long),
@@ -477,6 +533,7 @@ def main() -> None:
             artifact.get("new_tokens", NEW_TOKENS),
             max_seqs=artifact.get("max_seqs"),
             embeddings=artifact.get("embeddings"),
+            taps=artifact.get("taps", False),
         )
     write_refused(output_dir)
 

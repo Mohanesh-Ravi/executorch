@@ -659,6 +659,28 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
           kTextEmbeddingsMethod,
           kEmbeddingsMethod);
     }
+    // Outputs past the logits, such as a drafter's taps, come back as the
+    // token forwards return theirs; the first token forward stands for all,
+    // as they are exported alike.
+    ET_ASSIGN_OR_RETURN(
+        forward, module->method_meta(methods.front().name.c_str()));
+    bool same_outputs = meta.num_outputs() == forward.num_outputs();
+    for (std::size_t i = 1; same_outputs && i < meta.num_outputs(); ++i) {
+      const auto ours = meta.output_tensor_meta(i);
+      const auto theirs = forward.output_tensor_meta(i);
+      const auto rank = ours.ok() ? ours->sizes().size() : 0;
+      same_outputs = ours.ok() && theirs.ok() && rank > 0 &&
+          ours->scalar_type() == theirs->scalar_type() &&
+          ours->device().type() == theirs->device().type() &&
+          ours->device().index() == theirs->device().index() &&
+          theirs->sizes().size() == rank &&
+          ours->sizes()[rank - 1] == theirs->sizes()[rank - 1];
+    }
+    ET_CHECK_OR_RETURN_ERROR(
+        same_outputs,
+        InvalidProgram,
+        "CudaExecutor: %s must return the outputs the token forwards return",
+        kEmbeddingsMethod);
     // Exported, like forward_others, from min_selected_rows tokens; narrower
     // steps pad up to it.
     embeddings_method = EmbeddingsMethod{
@@ -795,6 +817,44 @@ Error CudaExecutor::set_input_embedder(InputEmbedder embedder) {
       "CudaExecutor: an embedder needs accepts and %s, before initialize()",
       embeds_on_device() ? "plan" : "materialize");
   embedder_ = std::move(embedder);
+  return Error::Ok;
+}
+
+Error CudaExecutor::embed_inputs(
+    const std::vector<llm_batching::Input>& inputs,
+    RawTargetStep& step) {
+  ET_CHECK_OR_RETURN_ERROR(
+      initialized_ && embeddings_method_ && embedder_,
+      InvalidState,
+      "CudaExecutor: embedding needs an initialized %s and an input embedder",
+      kEmbeddingsMethod);
+  std::size_t rows = 0;
+  for (const auto& input : inputs) {
+    rows += input.size;
+  }
+  ET_CHECK_OR_RETURN_ERROR(
+      rows == step.tokens.size(),
+      InvalidArgument,
+      "CudaExecutor: %zu input rows for a %zu-row step",
+      rows,
+      step.tokens.size());
+  if (!embeds_on_device()) {
+    ET_ASSIGN_OR_RETURN(embeddings, embedder_->materialize(inputs));
+    step.embeddings = std::move(embeddings);
+    return Error::Ok;
+  }
+  const auto guard =
+      ::executorch::extension::cuda::CUDAGuard::create(embeddings_device_);
+  ET_CHECK_OK_OR_RETURN_ERROR(guard.error());
+  ET_ASSIGN_OR_RETURN(plan, embedder_->plan(inputs));
+  ET_CHECK_OR_RETURN_ERROR(
+      plan.tokens.size() == rows,
+      InvalidArgument,
+      "CudaExecutor: the embedder planned %zu rows for a %zu-row step",
+      plan.tokens.size(),
+      rows);
+  step.tokens = std::move(plan.tokens);
+  step.embedding_spans = std::move(plan.spans);
   return Error::Ok;
 }
 
@@ -1002,32 +1062,11 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
   }
 
   RawTargetStep raw;
-  if (step->prepared) {
-    if (!embedder_) {
-      ET_LOG(Error, "CudaExecutor: a prepared input needs an input embedder");
-      return false;
-    }
-    if (embeds_on_device()) {
-      const auto guard =
-          ::executorch::extension::cuda::CUDAGuard::create(embeddings_device_);
-      auto plan = guard.ok() ? embedder_->plan(batch.inputs)
-                             : Result<EmbeddingPlan>(guard.error());
-      if (!plan.ok() || plan->tokens.size() != step->tokens.size()) {
-        ET_LOG(Error, "CudaExecutor: could not plan the batch's inputs");
-        return false;
-      }
-      step->tokens = std::move(plan->tokens);
-      raw.embedding_spans = std::move(plan->spans);
-    } else {
-      auto embeddings = embedder_->materialize(batch.inputs);
-      if (!embeddings.ok()) {
-        ET_LOG(Error, "CudaExecutor: could not materialize the batch's inputs");
-        return false;
-      }
-      raw.embeddings = std::move(*embeddings);
-    }
-  }
   raw.tokens = std::move(step->tokens);
+  if (step->prepared && embed_inputs(batch.inputs, raw) != Error::Ok) {
+    ET_LOG(Error, "CudaExecutor: could not embed the batch's inputs");
+    return false;
+  }
   raw.positions = std::move(step->positions);
   raw.seq_ids = std::move(step->seq_ids);
   raw.logit_indices.assign(
