@@ -240,16 +240,26 @@ def export_dflash(
     max_kv_seqs: int = 4,
     *,
     target_torchao: str | None = None,
+    kv_cache_dtype: str = "bf16",
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
     draft. TorchAO targets require BF16 activations and an off-graph KV cache.
     Supplying ``mmproj`` adds the ordinary target vision encoder.
+    ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache (see
+    ``export_cuda_batching``); the draft keeps a BF16 cache.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
     if (draft_gguf is None) == (draft_mlx is None):
         raise ValueError("Choose exactly one draft checkpoint")
+    if kv_cache_dtype != "bf16" and not (
+        backend == "cuda" and use_offgraph_kv_cache and kv_layout == "sequence"
+    ):
+        raise ValueError(
+            f"kv_cache_dtype={kv_cache_dtype!r} requires the CUDA off-graph KV "
+            "cache in the sequence layout"
+        )
     if target_torchao is not None:
         common.validate_torchao_export(
             backend,
@@ -349,6 +359,7 @@ def export_dflash(
             max_vision_patches=max_vision_patches,
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
+            kv_cache_dtype=kv_cache_dtype,
         )
         return
 
@@ -1295,6 +1306,13 @@ def main() -> None:
     )
 
     add_kv_layout_arguments(parser)
+    parser.add_argument(
+        "--kv-cache-dtype",
+        choices=common.KV_CACHE_DTYPES,
+        default="bf16",
+        help="Target KV cache format, as in export_solo.py (CUDA with "
+        "--use-offgraph-kv-cache --kv-layout sequence). The draft keeps BF16.",
+    )
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
     common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
@@ -1310,6 +1328,7 @@ def main() -> None:
         args,
         torchao_flag="--target-torchao" if args.target_torchao else None,
     )
+    common.validate_kv_cache_dtype_cli(parser, args)
     common.load_torchao_helion_kernels(parser, args, args.target_torchao)
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
@@ -1338,6 +1357,7 @@ def main() -> None:
         forward_sizes=[int(n) for n in args.forward_sizes.split(",") if n],
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
+        kv_cache_dtype=args.kv_cache_dtype,
     )
 
 

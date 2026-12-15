@@ -280,8 +280,8 @@ On CUDA, a TorchAO 8da4w checkpoint can also be used with `--mmproj`:
 use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`
 instead of `--target-gguf` for DFlash export. Keep `--use-offgraph-kv-cache`
 and BF16 activations. The existing projector and host image preprocessing
-paths are unchanged. CUDA DFlash uses a BF16 KV cache; solo can also use
-`--kv-cache-dtype q4_gs32_zpf16` with `--kv-layout sequence`.
+paths are unchanged. Solo and DFlash can use `--kv-cache-dtype q4_gs32_zpf16`
+with `--kv-layout sequence` for the target; the DFlash draft cache stays BF16.
 
 The server's `--max-context` sets the per-session runtime limit and must not
 exceed the exported limit. Runtime cache allocation is separate from that limit.

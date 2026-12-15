@@ -20,6 +20,8 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
 }
+# Off-graph KV storage: BF16 everywhere, or q4_gs32_zpf16 on the full-attention layers.
+KV_CACHE_DTYPES = ("bf16", "q4_gs32_zpf16")
 
 
 def has_torchao_8da4w_weights(model: nn.Module) -> bool:
@@ -185,6 +187,20 @@ def activation_dtype_for_cli(parser, args, *, torchao_flag=None):
         except (ValueError, NotImplementedError) as error:
             parser.error(f"{torchao_flag}: {error}")
     return dtype
+
+
+def validate_kv_cache_dtype_cli(parser, args) -> None:
+    if args.kv_cache_dtype == "bf16":
+        return
+    if args.backend != "cuda" or not args.use_offgraph_kv_cache:
+        parser.error(
+            f"--kv-cache-dtype {args.kv_cache_dtype} requires --backend cuda and "
+            "--use-offgraph-kv-cache."
+        )
+    if args.kv_layout != "sequence":
+        parser.error(
+            f"--kv-cache-dtype {args.kv_cache_dtype} requires --kv-layout sequence."
+        )
 
 
 class BoundMethodForward:
