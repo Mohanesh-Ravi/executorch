@@ -91,6 +91,62 @@ def _global_scale_tensor(gs, qdata):
     return gs.reshape((1, 1) if gs.numel() == 1 else (-1,)).contiguous()
 
 
+def nvfp4_block_scale_reference(amax, gs, training=None):
+    """NVFP4 block scales as the kernels' ``_nvfp4_block_scale``, as a
+    ``float8_e4m3fn`` tensor (``.view(torch.uint8)``: the bytes, ``.float()``:
+    the values): ``e4m3(clamp((amax * float32(1/6)) * gs, 0, 448))``, the
+    fake-quant reference as it runs on CUDA, or with ``training`` (default:
+    ``ET_CUDA_NVFP4_SCALE_CONVENTION=training``)
+    ``e4m3(clamp((amax * gs) * float32(1/6), 2**-9, 448))``."""
+    if training is None:
+        import os
+
+        training = os.environ.get("ET_CUDA_NVFP4_SCALE_CONVENTION", "qat") == "training"
+    sixth = torch.tensor(1 / 6, dtype=torch.float32, device=amax.device)
+    if training:
+        raw = ((amax.float() * gs) * sixth).clamp(2**-9, 448)
+    else:
+        raw = ((amax.float() * sixth) * gs).clamp(0, 448)
+    return raw.to(torch.float8_e4m3fn)
+
+
+def nvfp4_quantize_activation_reference(x, act_scale=None, training=None):
+    """Torch NVFP4 activation quantizer with the kernels' semantics: ``(codes
+    [M, K/2], E4M3 scale bytes [M, K/16], g [M])``. NaN counts as 0. The
+    global scale ``gs`` is ``1 / act_scale`` (static) or ``(1 / max(row_amax,
+    1e-12)) * 2688`` (an Inf amax counts as FLT_MAX, as the reference's
+    ``nan_to_num``), block scales ``bs`` are ``nvfp4_block_scale_reference``,
+    codes ``rtne_e2m1(x * (gs / bs))`` saturating at 6 (+0 where ``bs`` is 0),
+    and ``g = 1 / gs`` is the decode multiplier. Every division has a tensor
+    divisor: CUDA divides by a Python scalar as a multiply by its rounded
+    reciprocal, not the kernels' IEEE division."""
+    m, k = x.shape
+    x = x.float()
+    blocks = torch.where(x.isnan(), 0.0, x).reshape(m, k // 16, 16)
+    block_max = blocks.abs().amax(2)
+    one = torch.ones_like(block_max[:, :1])
+    if act_scale is None:
+        amax = block_max.amax(1, keepdim=True)
+        amax = amax.clamp(1e-12, torch.finfo(torch.float32).max)
+        gs = (one / amax) * 2688.0
+    else:
+        gs = one / act_scale.float().reshape(1, 1)
+    sf = nvfp4_block_scale_reference(block_max, gs, training)
+    sf32 = sf.float()
+    nz = sf32 != 0
+    multiplier = gs / torch.where(nz, sf32, 1.0)
+    v = torch.where(nz[:, :, None], blocks * multiplier[:, :, None], 0.0)
+    a = v.abs()
+    codes = sum(
+        (a > t) if strict else (a >= t)
+        for t, strict in zip((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0), (1, 0) * 4)
+    )
+    codes = torch.where(v.isnan(), 0, codes | (v.signbit().long() << 3))
+    codes = codes.reshape(m, k).to(torch.uint8)
+    g = (one / gs).reshape(m)
+    return codes[:, ::2] | (codes[:, 1::2] << 4), sf.view(torch.uint8), g
+
+
 class CudaNVFP4Tensor(TorchAOBaseTensor):
     """Layout read by the CUDA kernels: ``qdata`` is ``(N, K / 2)`` uint8 with
     element ``2j`` in the low nibble of byte ``j`` (torchao order, unlike
