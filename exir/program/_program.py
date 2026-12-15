@@ -1962,6 +1962,13 @@ class EdgeProgramManager:
         return et_pm
 
 
+def _check_files(*cords: Cord) -> None:
+    """Raise if data in `cords` was replaced or changed size since it was wrapped."""
+    for cord in cords:
+        for data in cord.file_backed_buffers():
+            data._checked_stat()
+
+
 class ExecutorchProgramManager:
     """
     Package of one or more `ExportedPrograms` in Execution dialect. Designed to simplify
@@ -2142,8 +2149,13 @@ class ExecutorchProgramManager:
     def write_tensor_data_to_file(self, outdir) -> None:
         """
         Writes the serialized ExecuTorch data files to the directory at `outdir`.
+
+        Raises:
+            RuntimeError: Data to write was replaced or changed size. If it changed
+                before the call, no file is written.
         """
         assert self._tensor_data is not None
+        _check_files(*self._tensor_data.values())
         for filename, cord in self._tensor_data.items():
             if not filename.endswith(".ptd"):
                 filename += ".ptd"
@@ -2157,11 +2169,14 @@ class ExecutorchProgramManager:
 
         Raises:
             ValueError: `path` does not end with ".pte".
-            OSError: The write failed.
+            RuntimeError: Data for the .pte or a .ptd file was replaced or changed
+                size. If it changed before the call, `path` is left as it was.
+            OSError: A file could not be read or written.
         """
         if path[-4:] != ".pte":
             logging.error(f"Path {path} does not end with .pte")
             raise ValueError(f"Path {path} does not end with .pte")
+        _check_files(self._pte_data, *self._tensor_data.values())
         with open(path, "wb") as file:
             self.write_to_file(file)
         logging.info(f"Saved exported program to {path}")

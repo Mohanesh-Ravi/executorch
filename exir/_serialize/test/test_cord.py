@@ -9,6 +9,9 @@ import io
 import os
 import tempfile
 import unittest
+from functools import partial
+from typing import IO
+from unittest.mock import patch
 
 from executorch.exir._serialize._cord import Cord, FileBackedData
 
@@ -82,3 +85,60 @@ class TestCord(unittest.TestCase):
                 self.assertEqual(b"PrefixFileBacked", bytes(cord))
 
             self.assertEqual([], os.listdir(directory))
+
+    def test_read_raises_once_the_file_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data")
+            with open(path, "wb") as f:
+                f.write(b"FileBacked")
+            data = FileBackedData(path)
+            out = io.BytesIO()
+            reads = {
+                "to_bytes": data.to_bytes,
+                "sha256": data.sha256,
+                "prefix": lambda: data.prefix(1),
+                "write_to_file": lambda: data.write_to_file(out),
+            }
+            for size in (0, 20):
+                os.truncate(path, size)
+                for name, read in reads.items():
+                    with self.subTest(size=size, read=name):
+                        with self.assertRaises(RuntimeError):
+                            read()
+            # A file that changed before a read raises before anything is copied.
+            self.assertEqual(b"", out.getvalue())
+
+            open_and_check = data._open
+
+            def open_then_resize(size: int) -> IO[bytes]:
+                f = open_and_check()
+                os.truncate(path, size)
+                return f
+
+            for size in (0, 20):
+                for name, read in reads.items():
+                    with open(path, "wb") as f:
+                        f.write(b"FileBacked")
+                    with self.subTest(size_while_read=size, read=name):
+                        with patch.object(
+                            data, "_open", partial(open_then_resize, size)
+                        ):
+                            with self.assertRaises(RuntimeError):
+                                read()
+
+            with open(path, "wb") as f:
+                f.write(b"FileBacked")
+            data.sha256()
+            os.truncate(path, 0)
+            with self.subTest(cached="sha256"):
+                with self.assertRaises(RuntimeError):
+                    data.sha256()
+
+            # A file of the same size put at the path is another file.
+            with open(f"{path}.new", "wb") as f:
+                f.write(b"Replaced!!")
+            os.replace(f"{path}.new", path)
+            for name, read in reads.items():
+                with self.subTest(replaced=name):
+                    with self.assertRaises(RuntimeError):
+                        read()

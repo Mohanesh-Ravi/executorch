@@ -20,7 +20,7 @@ from executorch.exir import (
     ExecutorchBackendConfig,
     ExecutorchProgram,
 )
-from executorch.exir._serialize._cord import Cord
+from executorch.exir._serialize._cord import Cord, FileBackedData
 from executorch.exir.backend.test.op_partitioner_demo import (
     AddMulPartitionerDemo,
     AllNodesPartitionerDemo,
@@ -1389,6 +1389,62 @@ class TestProgramManagers(unittest.TestCase):
                 ):
                     with self.assertRaises(OSError):
                         save_pte_program(et, path, directory)
+
+    def test_save_raises_before_it_writes_if_data_changed_size(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [os.path.join(directory, n) for n in ("in_pte", "in_ptd")]
+            for path in paths:
+                with open(path, "wb") as f:
+                    f.write(b"FileBacked")
+            et._tensor_data["first"] = Cord(b"First")
+            et._tensor_data["weights"] = Cord(FileBackedData(paths[1]))
+            pte = os.path.join(directory, "model.pte")
+            save_pte_program(et, pte, directory)
+            with open(os.path.join(directory, "weights.ptd"), "rb") as f:
+                self.assertEqual(b"FileBacked", f.read())
+            outputs = [pte] + [
+                os.path.join(directory, n) for n in ("first.ptd", "weights.ptd")
+            ]
+            # The data that changes size, and the save that must raise before writing.
+            # Until the last case, file-backed data is only in a .ptd, as with CUDA.
+            saves = {
+                "write_tensor_data_to_file": (
+                    paths[1],
+                    lambda: et.write_tensor_data_to_file(directory),
+                ),
+                "save_pte_program": (
+                    paths[1],
+                    lambda: save_pte_program(et, pte, directory),
+                ),
+                "save": (paths[0], lambda: et.save(pte)),
+            }
+            for name, (path, save) in saves.items():
+                if name == "save":
+                    et._pte_data.append(FileBackedData(paths[0]))
+                os.truncate(path, 4)
+                for output in outputs:
+                    with open(output, "wb") as f:
+                        f.write(b"old")
+                with self.subTest(save=name):
+                    with self.assertRaisesRegex(RuntimeError, "has 4 bytes"):
+                        save()
+                    for output in outputs:
+                        with open(output, "rb") as f:
+                            self.assertEqual(b"old", f.read(), output)
+                os.truncate(path, 10)
+            # A file of the same size put at the path is another file.
+            with open(f"{paths[1]}.new", "wb") as f:
+                f.write(b"Replaced!!")
+            os.replace(f"{paths[1]}.new", paths[1])
+            with self.assertRaisesRegex(RuntimeError, "was replaced"):
+                save_pte_program(et, pte, directory)
+            for output in outputs:
+                with open(output, "rb") as f:
+                    self.assertEqual(b"old", f.read(), output)
 
     def test__transform_override_verifiers(self):
         """Test that _transform can override verifiers in the exported program."""
