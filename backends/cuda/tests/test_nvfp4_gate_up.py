@@ -265,10 +265,6 @@ def test_gated_linear_cpu_fallback():
 
 
 @CUDA
-@pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
-    reason="native E4M3 (SM89+) required",
-)
 @pytest.mark.parametrize("m", [1, 37])
 def test_gated_linear_weight_only(m):
     weight = gate_up_weight("cuda").with_act_dtype("bf16")
@@ -279,10 +275,6 @@ def test_gated_linear_weight_only(m):
 
 
 @CUDA
-@pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
-    reason="native E4M3 (SM89+) required",
-)
 @pytest.mark.parametrize("m", [1, 37])
 def test_gated_linear_emulated_nvfp4_activations(m, monkeypatch):
     monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: False)
@@ -429,10 +421,6 @@ def test_saved_gated_program_keeps_its_traced_policy(
 
 
 @CUDA
-@pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
-    reason="native E4M3 (SM89+) required",
-)
 def test_gated_linear_parameter_pte(monkeypatch):
     calls = []
     monkeypatch.setattr(

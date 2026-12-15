@@ -23,6 +23,7 @@ from executorch.backends.cuda.tests.nvfp4_test_utils import (
 )
 from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as kernels
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _has_native_e4m3,
     _has_native_fp4_conversion,
     nvfp4_bf16_decode,
     nvfp4_bf16_gemm,
@@ -33,10 +34,8 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.version.hip is not None
-    or torch.cuda.get_device_capability() < (8, 9),
-    reason="NVIDIA CUDA with native E4M3 (SM89+) required",
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="NVIDIA CUDA required",
 )
 
 
@@ -359,6 +358,17 @@ def test_gemv_split_k(m, split_k):
     torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.015)
 
 
+def skip_unbuilt_variant(native, native_e4m3):
+    """The launchers build NATIVE_E4M3 from the device: native E4M3 on SM89+,
+    the software decode below (selectable anywhere); native FP4 implies both."""
+    if native and not _has_native_fp4_conversion():
+        pytest.skip("native FP4 required")
+    if native_e4m3 and not _has_native_e4m3():
+        pytest.skip("native E4M3 (SM89+) required")
+    if native and not native_e4m3:
+        pytest.skip("native FP4 always builds the native E4M3 decode")
+
+
 def pinned_weight(row_pts, unit_scale):
     if row_pts:
         return CudaNVFP4Tensor.fuse_along_output(shards(512, device="cuda"))
@@ -405,7 +415,7 @@ def test_lm_head_coefficient_decodes_like_dequantize():
     assert row[0, 65].item() == 0.1015625
 
 
-def launch_pinned_gemv(x, w, native, half2, row_pts, unit_scale, split):
+def launch_pinned_gemv(x, w, native, half2, row_pts, unit_scale, split, native_e4m3):
     m, n, k = x.shape[0], w.shape[0], w.shape[1]
     y = torch.empty((m, n), device="cuda", dtype=x.dtype)
     partial = (
@@ -427,6 +437,7 @@ def launch_pinned_gemv(x, w, native, half2, row_pts, unit_scale, split):
         BN=16,
         BK=256,
         NATIVE=native,
+        NATIVE_E4M3=native_e4m3,
         HALF2=half2,
         ROW_PTS=row_pts,
         UNIT_SCALE=unit_scale,
@@ -442,16 +453,16 @@ def launch_pinned_gemv(x, w, native, half2, row_pts, unit_scale, split):
 # The autotuner picks the decode variant by timing; pin each one here.
 @pytest.mark.parametrize("unit_scale", [False, True])
 @pytest.mark.parametrize("row_pts", [False, True])
+@pytest.mark.parametrize("native_e4m3", [False, True])
 @pytest.mark.parametrize("native,half2", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("split", [1, 2])
-def test_pinned_gemv_variants(native, half2, row_pts, unit_scale, split):
-    if native and not _has_native_fp4_conversion():
-        pytest.skip("native FP4 required")
+def test_pinned_gemv_variants(native, half2, row_pts, unit_scale, split, native_e4m3):
+    skip_unbuilt_variant(native, native_e4m3)
     if unit_scale and row_pts:
         pytest.skip("unit_scale requires a scalar global scale")
     w = pinned_weight(row_pts, unit_scale)
     # K = 512 with BK = 256 gives both splits real work.
-    variant = (native, half2, row_pts, unit_scale, split)
+    variant = (native, half2, row_pts, unit_scale, split, native_e4m3)
     x = torch.randn(3, w.shape[1], device="cuda", dtype=torch.bfloat16)
     expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
     actual = launch_pinned_gemv(x, w, *variant)
@@ -460,7 +471,7 @@ def test_pinned_gemv_variants(native, half2, row_pts, unit_scale, split):
     assert torch.equal(launch_pinned_gemv(x, w, *variant), expected)
 
 
-def launch_pinned_w4a16(x, w, native, row_pts, split):
+def launch_pinned_w4a16(x, w, native, row_pts, split, native_e4m3):
     m, n, k = x.shape[0], w.shape[0], w.shape[1]
     y = torch.empty((m, n), device="cuda", dtype=x.dtype)
     partial = (
@@ -484,6 +495,7 @@ def launch_pinned_w4a16(x, w, native, row_pts, split):
         BK=128,
         GROUP_M=1,
         NATIVE=native,
+        NATIVE_E4M3=native_e4m3,
         ROW_PTS=row_pts,
         num_warps=4,
     )
@@ -496,17 +508,18 @@ def launch_pinned_w4a16(x, w, native, row_pts, split):
 
 @pytest.mark.parametrize("split", [1, 2])
 @pytest.mark.parametrize("row_pts", [False, True])
+@pytest.mark.parametrize("native_e4m3", [False, True])
 @pytest.mark.parametrize("native", [False, True])
-def test_pinned_w4a16_variants(native, row_pts, split):
-    if native and not _has_native_fp4_conversion():
-        pytest.skip("native FP4 required")
+def test_pinned_w4a16_variants(native, row_pts, native_e4m3, split):
+    skip_unbuilt_variant(native, native_e4m3)
     w = pinned_weight(row_pts, False)
+    variant = (native, row_pts, split, native_e4m3)
     x = torch.randn(37, w.shape[1], device="cuda", dtype=torch.bfloat16)
     expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
-    actual = launch_pinned_w4a16(x, w, native, row_pts, split)
+    actual = launch_pinned_w4a16(x, w, *variant)
     torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.015)
     x, expected = one_hot(w, 37)
-    assert torch.equal(launch_pinned_w4a16(x, w, native, row_pts, split), expected)
+    assert torch.equal(launch_pinned_w4a16(x, w, *variant), expected)
 
 
 @pytest.mark.parametrize("split_k", [1, 2])
@@ -598,6 +611,7 @@ def test_split_workspace_exceeds_int32(mode):
                 BK=64,
                 GROUP_M=1,
                 NATIVE=_has_native_fp4_conversion(),
+                NATIVE_E4M3=_has_native_e4m3(),
                 num_warps=4,
                 num_stages=3,
             )
@@ -695,7 +709,15 @@ def test_embedding_kernel_returns_zero_rows_for_invalid_ids():
     ids = torch.tensor([3, -1, 97], device="cuda")
     out = torch.empty((3, 192), device="cuda", dtype=torch.float32)
     kernels._embedding[(3, 1)](
-        ids, w.qdata, w.scale, w.per_tensor_scale, out, 97, 192, 256
+        ids,
+        w.qdata,
+        w.scale,
+        w.per_tensor_scale,
+        out,
+        97,
+        192,
+        256,
+        NATIVE_E4M3=_has_native_e4m3(),
     )
     torch.testing.assert_close(out[0], w.dequantize(torch.float32)[3], rtol=0, atol=0)
     assert not out[1:].any()
