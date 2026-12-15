@@ -33,12 +33,20 @@ pytestmark = pytest.mark.skipif(
 ACTS = ("nvfp4", "bf16")
 PTS_KINDS = ("scalar", "row", "unit")
 # Rows and environment that take each route.
-ROUTES = {"decode": (3, {}), "tile": (37, {})}
+ROUTES = {
+    "decode": (3, {}),
+    "tile": (37, {"ET_CUDA_NVFP4_PREFILL_IMPL": "kernel"}),
+    "dequant": (37, {"ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"}),
+}
 
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    monkeypatch.delenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", raising=False)
+    for name in (
+        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
+        "ET_CUDA_NVFP4_PREFILL_IMPL",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(params=["native", "emulated"])
@@ -67,6 +75,9 @@ class TritonOps(TorchDispatchMode):
 
 
 def route_ops(route, act, rows):
+    if route == "dequant":
+        qdq = {"triton::nvfp4_act_qdq"} if act == "nvfp4" else set()
+        return {"triton::nvfp4_dequant", *qdq}
     return {f"triton::nvfp4_{act}_{'decode' if route == 'decode' else 'gemm'}"}
 
 
@@ -137,7 +148,7 @@ def exact_weights(route, act, native):
     """Whether the route multiplies NVFP4 activation codes with the exact
     weights (native NVFP4 MMA or the dp4a GEMV) rather than with
     ``dequantize()``'s 16-bit weights."""
-    return act == "nvfp4" and (native or route == "decode")
+    return act == "nvfp4" and route != "dequant" and (native or route == "decode")
 
 
 def consumed(x, w):
@@ -305,16 +316,41 @@ def outlier_activations(rows, k, dtype):
 @pytest.mark.parametrize("act", ACTS)
 @pytest.mark.parametrize("route", ROUTES)
 def test_linears_consume_exactly_the_quantized_activations(
-    route, act, dtype, static, pts, native, monkeypatch
+    route, act, dtype, static, pts, native, monkeypatch, request
 ):
     # The output is the exact product of the quantizer's activations and the
-    # route's weights, up to FP32 accumulation and one output rounding;
-    # unquantized activations miss the bound.
+    # route's weights, up to FP32 accumulation and one output rounding (the
+    # dequant route consumes the reference's dequantized NVFP4 activations,
+    # global scale folded in); unquantized activations miss the bound.
+    # Some builds refuse to set these flags in some states, so they are
+    # restored best effort rather than through monkeypatch's strict undo.
+    matmul = torch.backends.cuda.matmul
+    for flag in (
+        "allow_bf16_reduced_precision_reduction",
+        "allow_fp16_reduced_precision_reduction",
+    ):
+        try:
+            old = getattr(matmul, flag)
+            setattr(matmul, flag, False)
+        except AttributeError:
+            continue
+
+        def restore(flag=flag, old=old):
+            try:
+                setattr(matmul, flag, old)
+            except AttributeError:
+                pass
+
+        request.addfinalizer(restore)
     rows, k = ROUTES[route][0], 512
     x = outlier_activations(rows, k, dtype)
     w = nvfp4_weight(k, pts, act, static)
     out = linear(route, x, w, monkeypatch)
     y, g = consumed(x, w)
+    if route == "dequant" and act == "nvfp4":
+        # The dequant route consumes the reference's dequantized activations,
+        # e2m1 * fl(block scale / gs) rounded to the activation dtype.
+        y, g = kernels.nvfp4_act_qdq(x, w.act_per_tensor_scale, True)[0].double(), 1.0
     weight = (
         exact_weight(w)
         if exact_weights(route, act, native)
@@ -322,11 +358,12 @@ def test_linears_consume_exactly_the_quantized_activations(
     )
     ref = (y @ weight.T) * g
     err = (k + 2) * 2.0**-24 * (y.abs() @ weight.abs().T) * g
+    ulps = 0.5
     assert out.dtype == dtype
-    assert within(out, ref, err, 0.5).all()
+    assert within(out, ref, err, ulps).all()
     if act != "bf16":
         raw = (x.double() @ weight.T).to(dtype)
-        assert not within(raw, ref, err, 0.5).all()
+        assert not within(raw, ref, err, ulps).all()
 
 
 @pytest.mark.parametrize("rows", sweep([1, 3, 8, 37, 64], [3, 37]))
@@ -339,6 +376,7 @@ def test_gated_linear_consumes_exactly_the_quantized_activations(
     # the same from exact products of the quantizer's activations: within
     # the first-order bound of the FP32 accumulation and the one rounding,
     # which unquantized activations miss.
+    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", "kernel")
     k = 512
     w = CudaNVFP4Tensor.fuse_along_output(shards(k, device="cuda")[:2])
     w = w.with_act_dtype(act)
