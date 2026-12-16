@@ -38,6 +38,15 @@ void* CPUCachingAllocator::allocate(size_t size, size_t alignment) {
       ET_LOG(Error, "Failed to allocate memory");
       return nullptr;
     }
+    // Keep room so reset() can cache this block. Past max_size_, it frees all.
+    if (current_size_ + size <= max_size_) {
+      auto& cached = available_map_[size];
+      auto& block_count = block_counts_[size];
+      if (cached.capacity() <= block_count) {
+        cached.reserve(2 * block_count + 1);
+      }
+      ++block_count;
+    }
     current_size_ += size;
     allocation_map_[ptr] = size;
     return alignPointer(ptr, alignment);
@@ -58,6 +67,7 @@ void CPUCachingAllocator::free_everything() {
     }
   }
   available_map_.clear();
+  block_counts_.clear();
   for (const auto& it : allocation_map_) {
     void* ptr = it.first;
     std::free(ptr);
@@ -81,8 +91,15 @@ void CPUCachingAllocator::reset() {
     for (auto& it : allocation_map_) {
       void* ptr = it.first;
       size_t alloc_size = it.second;
-      // Cache the memory
-      available_map_[alloc_size].push_back(ptr);
+      // Caching past the room allocate() kept would allocate, so free instead.
+      auto slot = available_map_.find(alloc_size);
+      if (slot != available_map_.end() &&
+          slot->second.size() < slot->second.capacity()) {
+        slot->second.push_back(ptr);
+      } else {
+        std::free(ptr);
+        current_size_ -= alloc_size;
+      }
     }
     allocation_map_.clear();
   }

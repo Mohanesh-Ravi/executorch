@@ -49,7 +49,7 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
    * Cache key is the size of the allocation.
    * If requested size is found in the cache returns the cached pointer.
    * What it does not do:
-   * No speculative allocation for any future allocations.
+   * No speculative allocation of blocks, only of the room to cache them.
    */
  private:
   void free_everything();
@@ -59,6 +59,9 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
   // New invariants must be written.
   FlatHashMap<size_t, SmallVector<void*, 16>> available_map_;
   FlatHashMap<void*, size_t> allocation_map_;
+  // Number of blocks malloced per size within max_size_. allocate() keeps room
+  // for them in available_map_, so reset() can cache them without allocating.
+  FlatHashMap<size_t, size_t> block_counts_;
   // Since allocation_map_ and other member variables are mutated/read via
   // all public APIs, we need a mutex to protect concurrent access to these
   // instance members.
@@ -83,6 +86,8 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
   void* allocate(
       size_t size,
       size_t alignment = kCachingAllocatorDefaultAlignment) override;
+  // Returns the blocks handed out since the last reset to the cache, freeing
+  // any without room, or everything when over max_size. Does not allocate.
   void reset() override;
   ~CPUCachingAllocator();
 };

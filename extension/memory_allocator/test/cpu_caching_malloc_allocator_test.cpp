@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -24,7 +25,46 @@ class CPUCachingAllocatorTest : public ::testing::Test {
   }
 };
 
-bool is_aligned(const void* ptr, size_t alignment) {
+// AddressSanitizer calls this hook on every heap allocation. Other builds never
+// call it, so there the count stays 0.
+static std::atomic<size_t> heap_allocations{0};
+extern "C" void __sanitizer_malloc_hook(const volatile void* ptr, size_t size);
+extern "C" void __sanitizer_malloc_hook(const volatile void*, size_t) {
+  ++heap_allocations;
+}
+
+// Reads the protected cache, so tests can check the room reset() needs.
+class TestCachingAllocator : public CPUCachingAllocator {
+ public:
+  using CPUCachingAllocator::CPUCachingAllocator;
+
+  // The capacity of each cache slot, in map order.
+  std::vector<size_t> slot_capacities() const {
+    std::vector<size_t> capacities;
+    for (const auto& it : available_map_) {
+      capacities.push_back(it.second.capacity());
+    }
+    return capacities;
+  }
+
+  size_t cached_blocks() const {
+    size_t blocks = 0;
+    for (const auto& it : available_map_) {
+      blocks += it.second.size();
+    }
+    return blocks;
+  }
+
+  // Swaps each cache slot with a new one, which drops a std::vector's room, as
+  // a subclass trimming its cache might. Only call it with no block cached.
+  void drop_room() {
+    for (auto& it : available_map_) {
+      decltype(it.second)().swap(it.second);
+    }
+  }
+};
+
+static bool is_aligned(const void* ptr, size_t alignment) {
   uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
   return (addr & (alignment - 1)) == 0;
 }
@@ -307,6 +347,94 @@ TEST_F(CPUCachingAllocatorTest, ResetMultipleTimes) {
     EXPECT_EQ(p, p2);
     allocator.reset();
   }
+}
+
+TEST_F(CPUCachingAllocatorTest, ResetDoesNotAllocate) {
+  TestCachingAllocator allocator(1024 * 1024); // 1MB max size
+
+  for (int round = 0; round < 3; ++round) {
+    // Each round, reset() caches more blocks of one size than in any round
+    // before, and a block of a size it has never cached.
+    for (int i = 0; i < 20 * (round + 1); ++i) {
+      EXPECT_NE(allocator.allocate(256), nullptr);
+    }
+    EXPECT_NE(allocator.allocate(64 * (round + 1)), nullptr);
+
+    // AddressSanitizer builds count every heap allocation in reset(). All
+    // builds see a new or grown cache slot.
+    const auto capacities = allocator.slot_capacities();
+    const size_t allocations = heap_allocations;
+    allocator.reset();
+    EXPECT_EQ(heap_allocations.load(), allocations);
+    EXPECT_EQ(allocator.slot_capacities(), capacities);
+    // It caches every block malloced so far, 21 more each round.
+    EXPECT_EQ(allocator.cached_blocks(), 21u * (round + 1));
+  }
+
+  // If the room is gone, reset() frees the block instead of growing a slot.
+  TestCachingAllocator trimmed(1024); // 1KB max size
+  EXPECT_NE(trimmed.allocate(600), nullptr);
+  trimmed.drop_room();
+  const auto capacities = trimmed.slot_capacities();
+  trimmed.reset();
+  EXPECT_EQ(trimmed.slot_capacities(), capacities);
+  // It also stops counting the freed bytes, so the next block fits the max size
+  // and gets cached.
+  EXPECT_NE(trimmed.allocate(600), nullptr);
+  trimmed.reset();
+  EXPECT_EQ(trimmed.cached_blocks(), 1u);
+}
+
+TEST_F(CPUCachingAllocatorTest, CacheHitsDoNotGrowRoom) {
+  TestCachingAllocator reused(1024 * 1024); // 1MB max size
+  TestCachingAllocator fresh(1024 * 1024); // 1MB max size
+
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_NE(reused.allocate(256), nullptr);
+  }
+  reused.reset();
+  // Only blocks from malloc need room, so 20 cache hits and one new block
+  // must leave the same room as 21 new blocks.
+  for (int i = 0; i < 21; ++i) {
+    EXPECT_NE(reused.allocate(256), nullptr);
+    EXPECT_NE(fresh.allocate(256), nullptr);
+  }
+  EXPECT_EQ(reused.slot_capacities(), fresh.slot_capacities());
+}
+
+TEST_F(CPUCachingAllocatorTest, ResetOverMaxSizeDoesNotGrowCache) {
+  TestCachingAllocator allocator(1024); // 1KB max size
+
+  std::vector<size_t> capacities;
+  for (int round = 0; round < 6; ++round) {
+    for (int i = 0; i < 20; ++i) {
+      EXPECT_NE(allocator.allocate(256), nullptr);
+    }
+    // Freeing everything must also forget the block counts, or the room kept
+    // for the cache keeps growing.
+    if (round > 0) {
+      EXPECT_EQ(allocator.slot_capacities(), capacities);
+    }
+    capacities = allocator.slot_capacities();
+    allocator.reset(); // Over the max size, so this frees everything.
+    EXPECT_TRUE(allocator.slot_capacities().empty());
+  }
+}
+
+TEST_F(CPUCachingAllocatorTest, AllocateKeepsRoomOnlyUpToMaxSize) {
+  // One block, padded by alignment - 1 in allocate(), fills the max size.
+  TestCachingAllocator allocator(256 + kDefaultAlignment - 1);
+
+  // reset() caches a block that reaches the max size, so it needs room.
+  EXPECT_NE(allocator.allocate(256), nullptr);
+  const auto capacities = allocator.slot_capacities();
+  allocator.reset();
+  EXPECT_EQ(allocator.slot_capacities(), capacities);
+  EXPECT_EQ(allocator.cached_blocks(), 1u);
+
+  // reset() will free a block past the max size, so it needs none.
+  EXPECT_NE(allocator.allocate(512), nullptr);
+  EXPECT_EQ(allocator.slot_capacities(), capacities);
 }
 
 TEST_F(CPUCachingAllocatorTest, ResetFreesEverythingWhenOverMaxSize) {
